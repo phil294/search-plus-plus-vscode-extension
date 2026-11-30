@@ -6,6 +6,7 @@ node --version >/dev/null || { echo "node missing"; exit 1; }
 
 pause() {
     read -r -n 1 -s -p 'Press any key to continue. . .'
+    while read -r -t 0; do read -r -n 1 -s; done # flush on multi char keys
     echo
 }
 
@@ -17,11 +18,11 @@ trap on_close EXIT
 
 run() {
     while :; do
-        echo "Running: $*" >&2
+        echo "### Running ###: $*" >&2
         local status=0
         bash -c "$*" || status=$?
         [[ $status == 0 ]] && break
-        echo "Failed" >&2
+        echo "Failed with status $status" >&2
         read -r -n 1 -s -p 'Press any key to retry or Ctrl+C to exit'
         echo
     done
@@ -33,6 +34,7 @@ pause
 if ! [ -z "$(git status --porcelain)" ]; then
     echo 'git working tree not clean'
     # exit 1
+    pause
 fi
 
 run git push --tags origin master --dry-run
@@ -40,7 +42,14 @@ run git push --tags origin master --dry-run
 run node_modules/.bin/vsce verify-pat
 run node_modules/.bin/ovsx verify-pat -p "$(cat ~/.open-vsx-access-token)"
 
-: '
+run gh auth status
+verify_gh() {
+    test "$(gh repo view --json viewerPermission -q .viewerPermission)" = "ADMIN"
+}
+export -f verify_gh
+run verify_gh
+
+: ''
 run node_modules/.bin/ncu --cooldown 50 -u -x '@types/vscode'
 run npm i
 if ! [ -z "$(git status --porcelain)" ]; then
@@ -70,7 +79,7 @@ echo built
 echo built. manual tests:
 pause
 
-vscodium --extensionDevelopmentPath="$PWD" --disable-extensions
+code --extensionDevelopmentPath="$PWD" --disable-extensions
 pause
 pause
 

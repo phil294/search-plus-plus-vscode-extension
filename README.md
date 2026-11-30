@@ -48,11 +48,11 @@ Or if you want to revert some overrides, prefix with `-`, like
 
 ### Search
 
-![search](./demo/search.png | width=100)
+![search](./demo/search.png)
 
 Fast, and supports searching for multiple terms that don't need to be next to each other. For example, searching for `foo bar` will yield file results containing `bar some foo`.
 
-Searches are performed case insensitive, *unless* you include at least one uppercase letters in your query, then it's case sensitive.
+Options for both search case in/sensitive and regex search. Regex applies fast pre-filtering if possible, and otherwise falls back to VSCode's bundled ripgrep.
 
 Needs at least one of the search terms to consist of 3 letters or more.
 

@@ -15,6 +15,8 @@ createApp({
 		const exclude_query = ref(localStorage.getItem('search_exclude') || '')
 		const case_sensitive = ref(localStorage.getItem('search_case') === '1')
 		const use_regex = ref(localStorage.getItem('search_regex') === '1')
+		// plain search: every term may be anywhere in the file instead of all on one line
+		const file_scope = ref(localStorage.getItem('search_file_scope') === '1')
 		// Honour the explicit collapsed/expanded choice once the user has ever toggled it (persisted);
 		// only fall back to auto-expanding when there's filter content on first-ever use. Otherwise the
 		// panel reappeared every time the view was re-created (e.g. switching views and back).
@@ -428,6 +430,7 @@ createApp({
 				exclude: exclude_query.value,
 				case_sensitive: case_sensitive.value,
 				regex: use_regex.value,
+				file_scope: file_scope.value,
 			})
 		}
 		// Independent query histories (most-recent-first, de-duped, capped) for the search box and the
@@ -546,6 +549,12 @@ createApp({
 				do_search()
 			else
 				highlight_search_terms()
+		}
+		const toggle_file_scope = () => {
+			file_scope.value = ! file_scope.value
+			localStorage.setItem('search_file_scope', file_scope.value ? '1' : '0')
+			if (search_query.value.trim())
+				do_search()
 		}
 
 		watch(show_filters, (v) => localStorage.setItem('search_show_filters', v ? '1' : '0'))
@@ -782,6 +791,6 @@ createApp({
 			if (search_query.value.trim())
 				on_search_input()
 		})
-		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, open_match, toggle_file, is_file_selected, is_match_selected }
+		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, open_match, toggle_file, is_file_selected, is_match_selected }
 	},
 }).mount('#app')

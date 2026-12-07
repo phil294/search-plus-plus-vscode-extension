@@ -67,7 +67,7 @@
 			line-height: 16px;
 			padding-top: 2px;
 			padding-bottom: 2px;
-			padding-right: 38px !important;
+			padding-right: 58px !important;
 			text-overflow: ellipsis;
 		}
 		.input-actions {
@@ -95,6 +95,11 @@
 		}
 		.input-toggle:hover {
 			background: var(--vscode-toolbar-hoverBackground);
+		}
+		.input-toggle:disabled {
+			opacity: .4;
+			cursor: default;
+			background: transparent;
 		}
 		.input-toggle.active {
 			background: var(--vscode-inputOption-activeBackground);
@@ -287,6 +292,7 @@
 					<div class="input-actions">
 						<button class="input-toggle" :class="{ active: case_sensitive }" @mousedown.prevent @click="toggle_case" title="Match Case (Alt+C)" tabindex="-1">Aa</button>
 						<button class="input-toggle" :class="{ active: use_regex }" @mousedown.prevent @click="toggle_regex" title="Use Regular Expression (Alt+R)" tabindex="-1">.*</button>
+						<button class="input-toggle" :class="{ active: file_scope && ! use_regex }" :disabled="use_regex" @mousedown.prevent @click="toggle_file_scope" title="Match Terms Anywhere in the File (not just on one line)" tabindex="-1"><i class="codicon codicon-files"></i></button>
 					</div>
 				</div>
 				<button class="toggle-filters" :class="{ active: show_filters }" @click="show_filters = ! show_filters" title="Toggle Search Details">

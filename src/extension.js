@@ -13,12 +13,13 @@ const { readFileSync } = require('fs')
 
 /** @typedef {import('./indexer').IndexDoc} IndexDoc */
 /** @typedef {import('./indexer').FileMeta} FileMeta */
+/** @typedef {{query:string, include?:string, exclude?:string, case_sensitive?:boolean, regex?:boolean, file_scope?:boolean}} SearchParams */
 
 /** Scans the in-memory text of open editors the on-disk index can't cover — untitled buffers, files with
  * unsaved changes, and files opened from outside the workspace — so search results include them like the
  * built-in search. Returns results shaped like search_lines; each carries `uri` so the webview can reopen
  * untitled/out-of-workspace docs. */
-function scan_open_documents(/** @type string */ query, /** @type {{regex:boolean, case_sensitive:boolean, roots:string[], limit:number}} */ { regex, case_sensitive, roots, limit }) {
+function scan_open_documents(/** @type string */ query, /** @type {{regex:boolean, file_scope:boolean, case_sensitive:boolean, roots:string[], limit:number}} */ { regex, file_scope, case_sensitive, roots, limit }) {
 	let q = query.trim()
 	if (! q)
 		return []
@@ -43,10 +44,16 @@ function scan_open_documents(/** @type string */ query, /** @type {{regex:boolea
 		if (scheme === 'file' && ! doc.isDirty && in_workspace(doc.uri.path))
 			continue
 		let lines = doc.getText().split(/\r?\n/)
+		if (file_scope) {
+			let whole = case_sensitive ? doc.getText() : doc.getText().toLowerCase()
+			if (! tokens.every(t => whole.includes(t)))
+				continue
+		}
 		let matches = []
 		for (let i = 0; i < lines.length && total < limit; i++) {
 			let line = lines[i] || ''
-			let hit = re ? re.test(line) : tokens.every(t => (case_sensitive ? line : line.toLowerCase()).includes(t))
+			let hay = case_sensitive ? line : line.toLowerCase()
+			let hit = re ? re.test(line) : file_scope ? tokens.some(t => hay.includes(t)) : tokens.every(t => hay.includes(t))
 			if (! hit)
 				continue
 			matches.push({ line_number: i + 1, line_text: line_preview(line, re ? re.exec(line)?.index ?? -1 : plain_match_index(line, tokens, case_sensitive)) })
@@ -381,7 +388,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 
 	/** @type {vscode.WebviewView | null} */
 	let webview = null
-	/** @type {{query:string, include?:string, exclude?:string, case_sensitive?:boolean, regex?:boolean}|null} */
+	/** @type {SearchParams|null} */
 	let last_search = null
 	// Bumped on every new search/clear so a slow phase-2 (line scan) from a superseded query can't
 	// overwrite the results of the query the user is now looking at.
@@ -401,7 +408,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	// replaces its list) or 'results_live' for an in-place update after the index changed. The line index
 	// resolves matches (file + line number + preview) in a single DB query with no file reads, so the
 	// whole result set is posted at once — no streaming, no placeholder skeleton, no layout shift.
-	let run_search = async (/** @type {{query:string, include?:string, exclude?:string, case_sensitive?:boolean, regex?:boolean}} */ params, /** @type {'results'|'results_live'} */ type) => {
+	let run_search = async (/** @type {SearchParams} */ params, /** @type {'results'|'results_live'} */ type) => {
 		let folders = vscode.workspace.workspaceFolders || []
 		let workspace_folders = folders.map(folder => ({ name: folder.name, path: folder.uri.path }))
 		let include = parse_patterns(params.include)
@@ -440,13 +447,15 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					},
 				})
 			}
-		} else
+		} else if (params.file_scope)
+			found = await indexer_client.search_lines_in_files(params.query, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
+		else
 			found = await indexer_client.search_lines(params.query, 1000, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
 		if (gen !== search_gen)
 			return
 		// Fold in open editors the index can't see (untitled / unsaved / out-of-workspace), like built-in
 		// search. Fresh in-memory content replaces a stale indexed dupe (dirty files); new docs are appended.
-		let open_docs = scan_open_documents(params.query, { regex: !! params.regex, case_sensitive, roots: folders.map(f => f.uri.path), limit: 1000 })
+		let open_docs = scan_open_documents(params.query, { regex: !! params.regex, file_scope: !! params.file_scope && ! params.regex, case_sensitive, roots: folders.map(f => f.uri.path), limit: 1000 })
 		let merged = found.results
 		if (open_docs.length) {
 			let by_path = new Map(found.results.map(r => [r.path, r]))
@@ -468,9 +477,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	// past, each of which must finish before the next starts. Keep at most one search in flight plus one
 	// pending (always the newest); intermediate queries are dropped before they ever reach the worker.
 	let search_in_flight = false
-	/** @type {{params:{query:string, include?:string, exclude?:string, case_sensitive?:boolean, regex?:boolean}, type:'results'|'results_live'}|null} */
+	/** @type {{params:SearchParams, type:'results'|'results_live'}|null} */
 	let pending_search = null
-	let dispatch_search = (/** @type {{query:string, include?:string, exclude?:string, case_sensitive?:boolean, regex?:boolean}} */ params, /** @type {'results'|'results_live'} */ type) => {
+	let dispatch_search = (/** @type {SearchParams} */ params, /** @type {'results'|'results_live'} */ type) => {
 		if (search_in_flight) {
 			pending_search = { params, type } // supersede any earlier pending search; only the newest matters
 			return
@@ -506,7 +515,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 
 			webview_view.webview.onDidReceiveMessage(async (message) => {
 				if (message.type === 'search') {
-					last_search = { query: message.query, include: message.include, exclude: message.exclude, case_sensitive: !! message.case_sensitive, regex: !! message.regex }
+					last_search = { query: message.query, include: message.include, exclude: message.exclude, case_sensitive: !! message.case_sensitive, regex: !! message.regex, file_scope: !! message.file_scope }
 					if (! message.query?.trim()) {
 						search_gen++ // cancel any in-flight phase-2 from a previous query
 						pending_search = null // drop any queued search; we're clearing
@@ -563,15 +572,15 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 						}
 					} else if (q) {
 						let terms = q.split(/\s+/).filter(Boolean).map(t => case_sensitive ? t : t.toLowerCase())
-						// Plain search matches a line containing ALL terms (AND), so only highlight terms on
-						// lines that actually match — a global per-term scan lit up every stray `>` or `0`.
+						// Plain search matches a line containing ALL terms (AND; with file scope: ANY term), so only highlight
+						// terms on lines that actually match — a global per-term scan lit up every stray `>` or `0`.
 						let doc = editor.document
 						// Prefer the whole query as one run (terms in order, optional whitespace between); fall back to per-term.
 						let seq_re = new RegExp(terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? 'g' : 'gi')
 						for (let ln = 0; ln < doc.lineCount; ln++) {
 							let text = doc.lineAt(ln).text
 							let hay = case_sensitive ? text : text.toLowerCase()
-							if (! terms.every(t => hay.includes(t)))
+							if (! (last_search?.file_scope ? terms.some(t => hay.includes(t)) : terms.every(t => hay.includes(t))))
 								continue
 							let seq = [...text.matchAll(seq_re)]
 							if (seq.length) {

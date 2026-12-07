@@ -4,7 +4,7 @@ const { host_write, log_debug } = require('./log')
 
 // Methods with no side effects: once the parallel read-only reader worker is up these are routed to it,
 // so they run concurrently with a long index write on the writer instead of queuing behind it.
-const READ_METHODS = new Set(['all_meta_docs', 'all_file_paths', 'recent_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
+const READ_METHODS = new Set(['all_meta_docs', 'all_file_paths', 'recent_files', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
 
 /** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>}} RpcWorker */
 
@@ -142,6 +142,11 @@ class IndexerClient {
 	 * resolved entirely from the DB (no file reads). Files come ranked by relevance (see rank_files). */
 	search_lines(/** @type string */ word, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
 		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines', word, limit, filter)) // eslint-disable-line no-extra-parens
+	}
+
+	/** Like search_lines, but every term only has to occur somewhere in the file. */
+	search_lines_in_files(/** @type string */ word, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines_in_files', word, filter)) // eslint-disable-line no-extra-parens
 	}
 
 	/** Regex substring search: the pattern's mandatory literals drive an FTS prefilter, then each

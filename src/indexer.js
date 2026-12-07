@@ -21,6 +21,11 @@ const MAX_QUERY_LEN = 1000
 // spaces can't AND together thousands of phrases. The full token set is still enforced by the re-check.
 const MAX_FTS_TOKENS = 32
 
+// Caps for search_lines_in_files (terms anywhere in a file), which can't stream a LIMIT like search_lines.
+const files_search_max_files = 200
+const files_search_max_lines_per_file = 10
+const files_search_budget_ms = 3000
+
 // Heavy delete/insert churn (every branch switch re-indexes tens of thousands of files) piles freed
 // pages onto the freelist, and without auto_vacuum SQLite never hands them back to the OS — the file
 // only ratchets up to its high-water mark (observed: 4.5 -> 11 GiB). A full VACUUM reclaims it but
@@ -528,6 +533,91 @@ module.exports.Indexer = class {
 		}
 		let results = rank_files(by_path)
 		log_debug(`search_lines: ${Date.now() - start}ms (sql+fetch ${t_query - start}ms, filter+group ${Date.now() - t_query}ms), fetched ${rows.length} rows${has_path_filter ? ` (scanned ${scanned})` : ''} -> ${results.length} files, ${total_matches} matches | fts=${fts_query}`)
+		return { results, has_more }
+	}
+
+	/** Like search_lines, but each term only has to occur SOMEWHERE in the file (not on one line).
+	 * Returns the matching files with their lines that contain at least one of the terms. */
+	search_lines_in_files(/** @type {string} */ word, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
+		let start = Date.now()
+		let case_sensitive = !! filter.case_sensitive
+		let words = String(word).slice(0, MAX_QUERY_LEN).split(/\s+/).filter(Boolean).slice(0, MAX_FTS_TOKENS)
+		let terms = [...new Set(case_sensitive ? words : words.map(w => w.toLowerCase()))]
+		// The FTS drives candidate files via ONE term, the rarest: intersecting the FTS hits of several common
+		// terms costs seconds, whereas reading a candidate file's lines via idx_line_file_id is cheap.
+		let phrase = (/** @type string */ t) => '"' + t.replace(/"/g, '""') + '"'
+		let counts = terms.filter(t => t.length >= 3).map(t => ({ t, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [phrase(t)]).n) }))
+		if (! counts.length || counts.some(c => c.n === 0))
+			return { results: [], has_more: false }
+		let driver = counts.reduce((a, b) => b.n !== a.n ? b.n < a.n ? b : a : b.t.length > a.t.length ? b : a).t
+		let path_ok = build_path_filter(filter)
+		let seq_re = new RegExp(terms.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? '' : 'i')
+		/** @type {Map<string, {line_number:number, line_text:string, score:number}[]>} */
+		let by_path = new Map()
+		let checked = new Set()
+		let has_more = false
+		let scanned_files = 0
+		// Pages through the files of an FTS match (in index order), keeping those that contain every term.
+		let scan = (/** @type string */ fts_query) => {
+			let after = 0
+			while (true) {
+				if (by_path.size >= files_search_max_files || Date.now() - start > files_search_budget_ms) {
+					has_more = true
+					return
+				}
+				let hits = this.db.all('select fts.rowid as rowid, l.file_id as file_id from line_search_fts_trigram fts inner join line l on l.id = fts.rowid where fts.text match ? and fts.rowid > ? order by fts.rowid limit 2000',
+					[fts_query, after])
+				if (! hits.length)
+					return
+				after = Number(hits[hits.length - 1].rowid)
+				let ids = [...new Set(hits.map(h => Number(h.file_id)))].filter(id => ! checked.has(id))
+				for (let id of ids)
+					checked.add(id)
+				if (! ids.length)
+					continue
+				let files = this.db.all(`select id, path from file where id in (${ids.map(() => '?').join(',')})`, ids).filter(f => path_ok(String(f.path)))
+				if (! files.length)
+					continue
+				scanned_files += files.length
+				/** @type {Map<number, {line_no:number, text:string}[]>} */
+				let lines_by_file = new Map()
+				for (let row of this.db.all(`select file_id, line_no, text from line where file_id in (${files.map(() => '?').join(',')}) order by file_id, line_no`, files.map(f => f.id))) {
+					let arr = lines_by_file.get(Number(row.file_id)) || []
+					lines_by_file.set(Number(row.file_id), arr)
+					arr.push({ line_no: Number(row.line_no), text: String(row.text) })
+				}
+				for (let f of files) {
+					if (by_path.size >= files_search_max_files)
+						break
+					let missing = new Set(terms)
+					let matches = []
+					for (let { line_no, text } of lines_by_file.get(Number(f.id)) || []) {
+						let hay = case_sensitive ? text : text.toLowerCase()
+						let present = terms.filter(t => hay.includes(t))
+						if (! present.length)
+							continue
+						for (let t of present)
+							missing.delete(t)
+						let score = present.length === terms.length ? line_score(text, terms, seq_re, case_sensitive) : 0
+						matches.push({ line_number: line_no, line_text: line_preview(text, plain_match_index(text, terms, case_sensitive)), score })
+					}
+					if (missing.size)
+						continue
+					// keep the best lines of a huge file, so one file can't exhaust the whole result budget
+					if (matches.length > files_search_max_lines_per_file) {
+						matches.sort((a, b) => b.score - a.score || a.line_number - b.line_number)
+						matches.length = files_search_max_lines_per_file
+					}
+					by_path.set(String(f.path), matches)
+				}
+			}
+		}
+		// files with the exact phrase first, so the strongest matches can't be cut off by the file cap
+		if (words.length > 1)
+			scan(phrase(words.join(' ')))
+		scan(phrase(driver))
+		let results = rank_files(by_path)
+		log_debug(`search_lines_in_files: ${Date.now() - start}ms, driver "${driver}", checked ${checked.size} files (${scanned_files} after path filter) -> ${results.length} files${has_more ? ' (truncated)' : ''}`)
 		return { results, has_more }
 	}
 

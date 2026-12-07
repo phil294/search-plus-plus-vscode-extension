@@ -52,11 +52,9 @@ Or if you want to revert some overrides, prefix with `-`, like
 
 Fast, and supports searching for multiple terms that don't need to be next to each other. For example, searching for `foo bar` will yield file results containing `bar some foo`.
 
-Options for both search case in/sensitive and regex search. Regex applies fast pre-filtering if possible, and otherwise falls back to VSCode's bundled ripgrep.
+Options for search case in/sensitive, regex search and full file match mode. Regex applies fast pre-filtering if possible, and otherwise falls back to VSCode's bundled ripgrep.
 
 Needs at least one of the search terms to consist of 3 letters or more.
-
-Does not support Regex.
 
 Common navigation shortcuts <kbd>F4</kbd> and <kbd>Shift</kbd><kbd>F4</kbd> are also implemented. <!-- TODO: in overrides? shortcut section -->
 
@@ -89,6 +87,14 @@ This feature is actually very similar to the search panel. The results are the s
 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>O</kbd> or command `Search++: Go to Text in Current File`
 
 A replacement for the native `Go to Symbol in Editor`, but plain text based.
+
+### Open Recently Modified File
+
+Command `Search++: Open Recently Modified File` or `Search++: Open Recently Modified File (with ignored)`.
+
+Does not reorder based on input. Strictly sorting by for modification times.
+
+Note that our default file picker (above) also sorts by modification date, and more.
 
 ### Autocomplete
 

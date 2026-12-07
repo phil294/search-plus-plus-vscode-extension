@@ -626,6 +626,49 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri }
 }
 
 module.exports.show_file_picker = show_file_picker
+
+let format_age = (/** @type number */ mtime_s) => {
+	let s = Math.max(0, Date.now() / 1000 - mtime_s)
+	if (s < 60)
+		return 'just now'
+	for (let [unit, secs] of /** @type {[string, number][]} */ ([['y', 31536000], ['d', 86400], ['h', 3600], ['min', 60]])) // eslint-disable-line no-extra-parens
+		if (s >= secs)
+			return Math.floor(s / secs) + unit + ' ago'
+	return ''
+}
+
+/** Lists the 1000 most recently modified indexed files, newest first; typing filters without reordering. */
+module.exports.show_recently_modified = async (/** @type IndexerClient */ indexer_client, /** @type {{include_ignored:boolean, extension_uri?:import('vscode').Uri}} */ { include_ignored, extension_uri }) => {
+	if (extension_uri)
+		ensure_icons(extension_uri)
+	let folder_list = (vscode.workspace.workspaceFolders || []).map(f => ({ name: f.name, path: f.uri.path }))
+	let qp = vscode.window.createQuickPick()
+	qp.matchOnDescription = true
+	;(/** @type {any} */ (qp)).sortByLabel = false // eslint-disable-line no-extra-parens
+	qp.placeholder = include_ignored ? 'Recently modified files (including ignored)' : 'Recently modified files'
+	qp.busy = true
+	qp.onDidHide(() => qp.dispose())
+	qp.onDidAccept(() => {
+		let item = /** @type {any} */ (qp.selectedItems[0]) // eslint-disable-line no-extra-parens
+		qp.hide()
+		if (item?._path)
+			vscode.commands.executeCommand('vscode.open', vscode.Uri.file(item._path))
+	})
+	qp.show()
+	try {
+		let files = await indexer_client.recent_files(1000, include_ignored)
+		qp.items = files.map(({ path: p, mtime }) => ({
+			label: basename(p),
+			description: describe_dir(p, folder_list) + ' · ' + format_age(mtime),
+			iconPath: file_icon(p),
+			_path: p,
+		}))
+	} catch (e) {
+		log_error('recently modified: recent_files failed', e)
+	} finally {
+		qp.busy = false
+	}
+}
 // Drop the cached empty-query ordering; call whenever recency or the indexed file set changes.
 module.exports.invalidate_empty_order_cache = () => { empty_order_cache = null }
 // Warm the file-list cache so the next Ctrl+P is instant. Call after each scan.

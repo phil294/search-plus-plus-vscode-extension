@@ -404,6 +404,13 @@ module.exports.Indexer = class {
 		return this.db.all('select path, mtime from file').map(r => ({ path: String(r.path), mtime: Number(r.mtime) }))
 	}
 
+	/** The `limit` most recently modified files. Without `include_ignored`, files recorded name-only
+	 * (gitignored, when search.useIgnoreFiles is on) are left out. */
+	recent_files(/** @type number */ limit, /** @type boolean */ include_ignored) {
+		return this.db.all(`select path, mtime from file ${include_ignored ? '' : 'where content_indexed = 1'} order by mtime desc, path limit ?`, [limit])
+			.map(r => ({ path: String(r.path), mtime: Number(r.mtime) }))
+	}
+
 	autocomplete_word(/** @type string */ word, /** @type number */ limit) {
 		log_debug('autocompleting', word, 'with limit', limit)
 		let start = Date.now()

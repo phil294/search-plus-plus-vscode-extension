@@ -159,6 +159,7 @@ const methods = {
 	set_index_params,
 	clear_index,
 	all_meta_docs: () => indexer.all_meta_docs(),
+	recent_files: (/** @type number */ limit, /** @type boolean */ include_ignored) => indexer.recent_files(limit, include_ignored),
 	all_file_paths: () => indexer.all_file_paths(),
 	autocomplete_word: (/** @type string */ word, /** @type number */ limit) => indexer.autocomplete_word(word, limit),
 	find_paths_by_word: (/** @type string */ word, /** @type number */ limit) => indexer.find_paths_by_word(word, limit),

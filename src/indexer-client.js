@@ -4,7 +4,7 @@ const { host_write, log_debug } = require('./log')
 
 // Methods with no side effects: once the parallel read-only reader worker is up these are routed to it,
 // so they run concurrently with a long index write on the writer instead of queuing behind it.
-const READ_METHODS = new Set(['all_meta_docs', 'all_file_paths', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
+const READ_METHODS = new Set(['all_meta_docs', 'all_file_paths', 'recent_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
 
 /** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>}} RpcWorker */
 
@@ -112,6 +112,10 @@ class IndexerClient {
 
 	all_meta_docs() {
 		return /** @type {Promise<import('./indexer').IndexDoc[]>} */ (this.call('all_meta_docs')) // eslint-disable-line no-extra-parens
+	}
+
+	recent_files(/** @type number */ limit, /** @type boolean */ include_ignored) {
+		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('recent_files', limit, include_ignored)) // eslint-disable-line no-extra-parens
 	}
 
 	/** cached; invalidated whenever the index changes. Each entry carries mtime (unix seconds) so the

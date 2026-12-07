@@ -6,7 +6,7 @@ const { log_debug, log_info, log_error, log_warn, set_verbose } = require('./log
 const { IndexerClient } = require('./indexer-client')
 const { EXT_ID, word_split_regex } = require('./global')
 const { find_files, find_indexed_paths, ripgrep_search_lines } = require('./find-files')
-const { show_file_picker, invalidate_empty_order_cache, prefetch_file_paths } = require('./file-picker')
+const { show_file_picker, show_recently_modified, invalidate_empty_order_cache, prefetch_file_paths } = require('./file-picker')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
 const { RecencyStore } = require('./recency')
 const { readFileSync } = require('fs')
@@ -722,6 +722,10 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri })),
 		vscode.commands.registerCommand('search++.goToTextInWorkspace', () =>
 			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri })),
+		vscode.commands.registerCommand('search++.openRecentlyModifiedFile', () =>
+			show_recently_modified(indexer_client, { include_ignored: false, extension_uri: context.extensionUri })),
+		vscode.commands.registerCommand('search++.openRecentlyModifiedFileWithIgnored', () =>
+			show_recently_modified(indexer_client, { include_ignored: true, extension_uri: context.extensionUri })),
 		vscode.commands.registerCommand('search++.focusNextResult', () =>
 			webview?.webview.postMessage({ type: 'nav', direction: 'next' })),
 		vscode.commands.registerCommand('search++.focusPreviousResult', () =>

@@ -57,6 +57,16 @@
 				"command": "search++.rebuildIndex",
 				"title": "Rebuild Index",
 				"category": "Search++"
+			},
+			{
+				"command": "search++.openRecentlyModifiedFile",
+				"title": "Open Recently Modified File",
+				"category": "Search++"
+			},
+			{
+				"command": "search++.openRecentlyModifiedFileWithIgnored",
+				"title": "Open Recently Modified File (with ignored)",
+				"category": "Search++"
 			}
 		],
 		"keybindings": [

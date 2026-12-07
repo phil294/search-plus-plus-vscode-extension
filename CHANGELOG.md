@@ -4,6 +4,11 @@ Entries usually sorted by importance.
 
 <!-- CHANGELOG_PLACEHOLDER -->
 
+### v0.0.13 2026-12-07
+
+- [`e2a2433`](https://github.com/phil294/search++/commit/e2a2433) Add new "Open Recently Modified File" and "Open Recently Modified File (with ignored)" commands
+- [`b08ffec`](https://github.com/phil294/search++/commit/b08ffec) Search: add option to search for all words throughout the files, not just same line
+
 ### v0.0.12 2026-11-30
 
 Various performance and UX improvements. Things are pretty much where they need to be now, except indexing (on branch switch etc.) is annoyingly slow and needs further investigation.

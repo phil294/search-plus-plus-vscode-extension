@@ -267,9 +267,16 @@ module.exports.Indexer = class {
 		let freelist = Number(this.db.get('pragma freelist_count').freelist_count)
 		if (! page_count || freelist / page_count < incremental_vacuum_min_free_ratio)
 			return
+		if (Number(this.db.get('pragma auto_vacuum').auto_vacuum) !== 2) {
+			if (! this._vacuum_hint_logged)
+				log_info(`${(freelist * 8192 / 1073741824).toFixed(1)} GiB of the index file is unused space that can't be reclaimed automatically (index created before incremental auto_vacuum). Run "Search++: Rebuild Index" once to fix.`)
+			this._vacuum_hint_logged = true
+			return
+		}
 		let t = Date.now()
 		this.db.exec(`pragma incremental_vacuum(${incremental_vacuum_max_pages})`)
-		log_info(`incremental_vacuum: ${freelist} free pages, reclaimed up to ${incremental_vacuum_max_pages} in ${Date.now() - t}ms`)
+		let after = Number(this.db.get('pragma freelist_count').freelist_count)
+		log_info(`incremental_vacuum: reclaimed ${freelist - after} of ${freelist} free pages in ${Date.now() - t}ms`)
 	}
 
 	index_docs(/** @type {IndexDoc[]} */ docs) {

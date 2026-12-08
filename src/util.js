@@ -19,6 +19,22 @@ module.exports.debounce = (/** @type {()=>any} */ fun, /** @type number */ time)
 module.exports.sleep = (/** @type number */ ms) =>
 	new Promise(r => setTimeout(r, ms))
 
+const deprioritized_dir_segments = new Set(['node_modules', 'vendor', 'bower_components', 'dist', 'build', 'out', 'third_party', 'target', '.venv', 'venv', '.next', '.nuxt', '.git', 'coverage', '__pycache__', '.cache'])
+
+/** True if any exact path segment of `p` is a known dependency/build/vendor directory.
+ * Segment-exact so `vendor/x` hits but `vendored.js` doesn't. */
+module.exports.is_deprioritized_path = (/** @type string */ p) => {
+	let start = 0
+	for (let i = 0; i <= p.length; i++) {
+		if (i !== p.length && p.charCodeAt(i) !== 47) // '/'
+			continue
+		if (i > start && deprioritized_dir_segments.has(p.slice(start, i)))
+			return true
+		start = i + 1
+	}
+	return false
+}
+
 /** Where a plain (non-regex) query matches in a line: the whole query as one in-order run (optional
  * whitespace between terms) if present, else the earliest single term; -1 if none. */
 module.exports.plain_match_index = (/** @type string */ text, /** @type string[] */ terms, /** @type boolean */ case_sensitive) => {

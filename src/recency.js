@@ -34,6 +34,12 @@ class RecencyStore {
 	get(/** @type string */ path) {
 		return this.map[path] || 0
 	}
+
+	/** paths opened within the last `window_ms`, most recent first */
+	recent(/** @type number */ window_ms) {
+		let cutoff = Date.now() - window_ms
+		return Object.entries(this.map).filter(([, ts]) => ts >= cutoff).sort((a, b) => b[1] - a[1]).map(([p]) => p)
+	}
 }
 
 module.exports.RecencyStore = RecencyStore

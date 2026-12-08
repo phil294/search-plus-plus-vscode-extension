@@ -4,7 +4,7 @@ const { host_write, log_debug } = require('./log')
 
 // Methods with no side effects: once the parallel read-only reader worker is up these are routed to it,
 // so they run concurrently with a long index write on the writer instead of queuing behind it.
-const READ_METHODS = new Set(['all_meta_docs', 'all_file_paths', 'recent_files', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
+const READ_METHODS = new Set(['all_meta_docs', 'recent_files', 'picker_default_order', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
 
 /** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>}} RpcWorker */
 
@@ -15,8 +15,6 @@ class IndexerClient {
 	constructor(/** @type import('vscode').ExtensionContext */ context, /** @type {{storage_path:string, verbose:boolean, on_progress:(n:number|null)=>any, index_params?:{max_index_size?:number, max_avg_line_length?:number}}} */ { storage_path, verbose, on_progress, index_params }) {
 		this.on_progress = on_progress
 		this._id = 0
-		/** @type {{path:string, mtime:number}[]|null} */
-		this._file_paths_cache = null
 		// In development the sources ship as-is (src/worker.js). In a packaged build, src/ is
 		// stripped and the worker is bundled to the extension root as worker.js (see release.sh).
 		let worker_path = context.asAbsolutePath('src/worker.js')
@@ -92,21 +90,15 @@ class IndexerClient {
 		return this._call_on(target, method, args)
 	}
 
-	async sync_files(/** @type import('./indexer').FileMeta[] */ metas) {
-		this._file_paths_cache = null
-		let result = await this.call('sync_files', metas)
-		this._file_paths_cache = null
-		return result
+	sync_files(/** @type import('./indexer').FileMeta[] */ metas) {
+		return this.call('sync_files', metas)
 	}
 
-	async index_files(/** @type import('./indexer').FileMeta[] */ metas) {
-		let result = await this.call('index_files', metas)
-		this._file_paths_cache = null
-		return result
+	index_files(/** @type import('./indexer').FileMeta[] */ metas) {
+		return this.call('index_files', metas)
 	}
 
 	delete_paths(/** @type string[] */ paths) {
-		this._file_paths_cache = null
 		return this.call('delete_paths', paths)
 	}
 
@@ -118,12 +110,8 @@ class IndexerClient {
 		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('recent_files', limit, include_ignored)) // eslint-disable-line no-extra-parens
 	}
 
-	/** cached; invalidated whenever the index changes. Each entry carries mtime (unix seconds) so the
-	 * file picker can rank by modification time. */
-	async all_file_paths() {
-		if (! this._file_paths_cache)
-			this._file_paths_cache = /** @type {{path:string, mtime:number}[]} */ (await this.call('all_file_paths')) // eslint-disable-line no-extra-parens
-		return this._file_paths_cache
+	picker_default_order(/** @type number */ limit) {
+		return /** @type {Promise<string[]>} */ (this.call('picker_default_order', limit)) // eslint-disable-line no-extra-parens
 	}
 
 	autocomplete_word(/** @type string */ word, /** @type number */ limit) {
@@ -178,7 +166,6 @@ class IndexerClient {
 	}
 
 	clear_index() {
-		this._file_paths_cache = null
 		return this.call('clear_index')
 	}
 

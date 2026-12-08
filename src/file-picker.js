@@ -1,6 +1,8 @@
 let vscode = require('vscode')
 const { log_error, log_debug } = require('./log')
+const { existsSync } = require('fs')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
+const { is_deprioritized_path } = require('./util')
 
 /** @typedef {import('./indexer-client').IndexerClient} IndexerClient */
 
@@ -77,35 +79,36 @@ const recency_bonus_half_life_days = 1
 // - files living under a well-known dependency/build/vendor directory are rarely what you're looking
 //   for, so within an equally-tight match tier they sort below ordinary matches (a `dep` sort key applied
 //   AFTER the match-tightness tier). They still surface when they're a distinctly tighter match than the
-//   alternatives. Matching is by exact path segment, so `vendor/…` is deprioritised but `vendored_helper.js` is not.
-const deprioritized_dir_segments = new Set(['node_modules', 'vendor', 'bower_components', 'dist', 'build', 'out', 'third_party', 'target', '.venv', 'venv', '.next', '.nuxt', '.git', 'coverage', '__pycache__', '.cache'])
+//   alternatives. See is_deprioritized_path (util.js).
 
-/** True if any exact path segment of `p` is a known dependency/build/vendor directory (see
- * deprioritized_dir_segments). Segment-exact so `vendor/x` hits but `vendored.js` doesn't. */
-function is_deprioritized_path(/** @type string */ p) {
-	let start = 0
-	for (let i = 0; i <= p.length; i++) {
-		if (i !== p.length && p.charCodeAt(i) !== 47) // '/'
-			continue
-		if (i > start && deprioritized_dir_segments.has(p.slice(start, i)))
-			return true
-		start = i + 1
-	}
-	return false
+// The empty-query order minus recency (non-vendor first, then newest): computed by SQL on the reader
+// worker (picker_default_order), so opening the picker never sorts the full file list on the host thread.
+// Recently opened files are overlaid live on each open, so they don't invalidate this. After index
+// changes it's marked stale and refreshed in the background; until then the previous order is served.
+/** @type {string[] | null} */
+let default_order_cache = null
+const default_order_size = 1000
+let default_order_stale = false
+/** @type {NodeJS.Timeout|null} */
+let default_order_refresh_timer = null
+/** @type {Promise<void>|null} */
+let default_order_inflight = null
+
+let refresh_default_order = (/** @type IndexerClient */ indexer_client) => {
+	default_order_inflight ||= (async () => {
+		let t = Date.now()
+		default_order_stale = false
+		try {
+			default_order_cache = await indexer_client.picker_default_order(default_order_size)
+			log_debug(`file picker: default order refreshed (${default_order_cache.length} paths) in ${Date.now() - t}ms`)
+		} catch (e) {
+			log_error('file picker: picker_default_order failed', e)
+		} finally {
+			default_order_inflight = null
+		}
+	})()
+	return default_order_inflight
 }
-
-// Cache of the empty-query ordering (top slice only). Sorting every workspace path (hundreds of
-// thousands) is the one unbounded synchronous cost in the picker, so we keep the result and reuse it
-// across empty renders and picker re-opens. Invalidated (invalidate_empty_order_cache) whenever
-// recency changes (a file was opened) or the index changes (files added/removed/modified).
-/** @type {{p:string, base:string, rel:string}[] | null} */
-let empty_order_cache = null
-
-// Full file list, cached so re-opening the picker (Ctrl+P) is instant instead of blocking on an
-// all_file_paths RPC (50–1500ms when the worker is busy). Kept warm by a background refresh after every
-// open and an explicit prefetch after each scan (see prefetch_file_paths / extension.js).
-/** @type {{path:string, mtime:number}[] | null} */
-let cached_all_paths = null
 
 /** Score bonus in [0, mtime_bonus_max] for a file last modified `mtime` (unix seconds) ago, halving
  * every `mtime_bonus_half_life_days` days. */
@@ -258,6 +261,8 @@ const last_input_by_mode = new Map()
  * @param {{mode?: 'file'|'text_in_file'|'text_in_workspace', recency?: import('./recency').RecencyStore, extension_uri?: import('vscode').Uri}} [options]
  */
 async function show_file_picker(indexer_client, { mode, recency, extension_uri } = {}) {
+	let t_open = Date.now()
+	let first_render_logged = false
 	if (extension_uri)
 		ensure_icons(extension_uri)
 	let roots = workspace_roots()
@@ -283,32 +288,12 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri }
 	let original_selection = preview_editor?.selection
 	let accepted = false
 
-	// Load the file list from the warm cache when available (synchronous → the picker opens instantly,
-	// like built-in Ctrl+P), otherwise fetch once. Either way, kick a background refresh so the next
-	// open is instant and reflects any files added/removed since the cache was filled.
-	/** @type {{path:string, mtime:number}[]} */
-	let all_paths = cached_all_paths || []
-	if (! cached_all_paths) {
-		let t_fetch = Date.now()
-		try {
-			all_paths = await indexer_client.all_file_paths()
-			cached_all_paths = all_paths
-			log_debug(`file picker: fetched ${all_paths.length} path(s) in ${Date.now() - t_fetch}ms (cold)`)
-		} catch (e) {
-			log_error('file picker: all_file_paths failed', e)
-		}
-	} else
-		log_debug(`file picker: ${all_paths.length} path(s) from warm cache (instant)`)
-	indexer_client.all_file_paths()
-		.then(paths => { cached_all_paths = paths; empty_order_cache = null })
-		.catch((/** @type any */ e) => log_error('file picker: background all_file_paths refresh failed', e))
-
 	// Open editors the index doesn't list — untitled buffers and files opened from outside the workspace
-	// (dirty in-workspace files are already in all_paths) — so the picker can jump to them too.
+	// (in-workspace files, dirty or not, are indexed) — so the picker can jump to them too.
 	/** @type {{path:string, uri:string, base:string, mtime:number}[]} */
 	let extra_docs = []
 	let in_workspace = (/** @type string */ p) => roots.some(r => p === r || p.startsWith(r + '/'))
-	let seen_paths = new Set(all_paths.map(f => f.path))
+	let seen_paths = new Set()
 	for (let doc of vscode.workspace.textDocuments) {
 		let scheme = doc.uri.scheme
 		if (scheme !== 'file' && scheme !== 'untitled')
@@ -327,8 +312,6 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri }
 	let search_debounce = null
 	let workspace_token = 0
 	let file_token = 0
-	/** @type {NodeJS.Timeout|null} */
-	let files_debounce = null
 	let files_running = false
 	/** @type {string|null} */
 	let files_pending = null
@@ -354,28 +337,36 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri }
 				alwaysShow: true,
 				_action: { type: 'open', path: p, line: line_no, uri: extra_uri_by_path.get(p) },
 			}))
+			if (! first_render_logged) {
+				first_render_logged = true
+				log_debug(`file picker: first results ${Date.now() - t_open}ms after open`)
+			}
 		}
 
 		if (! tokens.length) {
-			// no query: recently-opened files first (within the last 5 days; older opens don't count),
-			// then most-recently-modified, then shortest path as a final tiebreak
-			let sort_ms = -1
-			if (! empty_order_cache) {
-				let t_sort = Date.now()
-				let rows = all_paths.map(({ path: p, mtime }) => {
-					let recency_ts = recency ? recency.get(p) : 0
-					if (t_sort - recency_ts > recency_ranking_window_ms)
-						recency_ts = 0
-					return { p, recency_ts, mtime, dep: is_deprioritized_path(p) ? 1 : 0 }
-				})
-				// recently-opened files still surface first; otherwise dependency/vendor dirs sink below
-				// ordinary files before the mtime/path-length tiebreaks apply.
-				rows.sort((a, b) => b.recency_ts - a.recency_ts || a.dep - b.dep || b.mtime - a.mtime || a.p.length - b.p.length)
-				empty_order_cache = rows.slice(0, 500).map(({ p }) => ({ p, base: basename(p), rel: relativize(p, roots) }))
-				sort_ms = Date.now() - t_sort
+			// no query: recently-opened files first (within the recency window), then the cached default order
+			let t0 = Date.now()
+			if (! default_order_cache)
+				await refresh_default_order(indexer_client)
+			if (my_token !== file_token)
+				return
+			let seen = new Set(extra_docs.map(d => d.path))
+			let rows = extra_docs.map(d => ({ p: d.path, base: d.base, rel: d.path }))
+			let add = (/** @type string */ p) => {
+				if (seen.has(p))
+					return
+				seen.add(p)
+				rows.push({ p, base: basename(p), rel: relativize(p, roots) })
 			}
-			render([...extra_docs.map(d => ({ p: d.path, base: d.base, rel: d.path })), ...empty_order_cache])
-			log_debug(`file picker: empty query, ${all_paths.length} path(s), showing ${empty_order_cache.length} — ${sort_ms === -1 ? 'cached order' : `sorted in ${sort_ms}ms`}`)
+			// the recency store is global across workspaces
+			for (let p of recency ? recency.recent(recency_ranking_window_ms) : [])
+				if (rows.length < 500 && in_workspace(p) && existsSync(p))
+					add(p)
+			for (let p of default_order_cache || [])
+				if (rows.length < 500)
+					add(p)
+			render(rows)
+			log_debug(`file picker: empty query, showing ${rows.length} in ${Date.now() - t0}ms${default_order_stale ? ' (default order stale, refresh pending)' : ''}`)
 			return
 		}
 
@@ -557,16 +548,12 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri }
 		}
 	}
 
+	// No debounce: run_files is single-flight, so keystrokes during a run collapse into one pending query.
 	let schedule_files = (/** @type string */ value) => {
-		if (files_debounce)
-			clearTimeout(files_debounce)
-		files_debounce = setTimeout(() => {
-			files_debounce = null
-			if (files_running)
-				files_pending = value
-			else
-				run_files(value)
-		}, 100)
+		if (files_running)
+			files_pending = value
+		else
+			run_files(value)
 	}
 
 	let update = () => {
@@ -669,14 +656,15 @@ module.exports.show_recently_modified = async (/** @type IndexerClient */ indexe
 		qp.busy = false
 	}
 }
-// Drop the cached empty-query ordering; call whenever recency or the indexed file set changes.
-module.exports.invalidate_empty_order_cache = () => { empty_order_cache = null }
-// Warm the file-list cache so the next Ctrl+P is instant. Call after each scan.
-module.exports.prefetch_file_paths = async (/** @type IndexerClient */ indexer_client) => {
-	try {
-		cached_all_paths = await indexer_client.all_file_paths()
-		empty_order_cache = null
-	} catch (e) {
-		log_error('prefetch_file_paths failed', e)
-	}
+// The indexed file set or mtimes changed: keep serving the current default order, refresh it shortly.
+module.exports.mark_file_list_stale = (/** @type IndexerClient */ indexer_client) => {
+	default_order_stale = true
+	if (default_order_refresh_timer)
+		clearTimeout(default_order_refresh_timer)
+	default_order_refresh_timer = setTimeout(() => {
+		default_order_refresh_timer = null
+		refresh_default_order(indexer_client)
+	}, 1000)
 }
+// Warm the default order so the next Ctrl+P is instant. Call after each scan.
+module.exports.prefetch_default_order = (/** @type IndexerClient */ indexer_client) => refresh_default_order(indexer_client)

@@ -3,7 +3,7 @@ const { mkdirSync, existsSync, rmSync } = require('fs')
 const micromatch = require('micromatch')
 const { log_debug, log_info, log_error, log_warn } = require('./log')
 const { word_split_regex } = require('./global')
-const { line_preview, plain_match_index } = require('./util')
+const { line_preview, plain_match_index, is_deprioritized_path } = require('./util')
 const BetterSqlite3 = require('better-sqlite3')
 
 // A single index_docs() call blocks the worker thread synchronously (better-sqlite3 is sync).
@@ -129,6 +129,7 @@ module.exports.Indexer = class {
 
 		let db_path = path.join(index_path, 'index6.db') // version bump after scheme change
 		this.db = new Db(db_path, { readonly })
+		this.db.register_function('is_dep', (/** @type any */ p) => is_deprioritized_path(String(p)) ? 1 : 0)
 
 		// path_ok() lets search_lines push the include/exclude path filter INTO the SQL, so the LIMIT
 		// counts only rows that actually pass it. Filtering after a LIMIT starved restrictive filters: a
@@ -403,17 +404,16 @@ module.exports.Indexer = class {
 		return /** @type {IndexDoc[]} */ (rows) // eslint-disable-line no-extra-parens
 	}
 
-	/** every recorded file path with its mtime (unix seconds), including binary/oversized files
-	 * (used by the file picker). */
-	all_file_paths() {
-		return this.db.all('select path, mtime from file').map(r => ({ path: String(r.path), mtime: Number(r.mtime) }))
-	}
-
 	/** The `limit` most recently modified files. Without `include_ignored`, files recorded name-only
 	 * (gitignored, when search.useIgnoreFiles is on) are left out. */
 	recent_files(/** @type number */ limit, /** @type boolean */ include_ignored) {
 		return this.db.all(`select path, mtime from file ${include_ignored ? '' : 'where content_indexed = 1'} order by mtime desc, path limit ?`, [limit])
 			.map(r => ({ path: String(r.path), mtime: Number(r.mtime) }))
+	}
+
+	/** The file picker's empty-query order: non-vendor before vendor/build dirs, then newest, then shortest. */
+	picker_default_order(/** @type number */ limit) {
+		return this.db.all('select path from file order by is_dep(path), mtime desc, length(path) limit ?', [limit]).map(r => String(r.path))
 	}
 
 	autocomplete_word(/** @type string */ word, /** @type number */ limit) {

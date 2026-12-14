@@ -38,7 +38,7 @@ createApp({
 		const has_more = ref(false)
 		const loading = ref(false)
 		const workspace_folders = ref(/** @type {{name:string, path:string}[]} */ ([])) // eslint-disable-line no-extra-parens
-		const search_input = ref(/** @type {HTMLInputElement|null} */ (null)) // eslint-disable-line no-extra-parens
+		const search_input = ref(/** @type {HTMLTextAreaElement|null} */ (null)) // eslint-disable-line no-extra-parens
 		const include_input = ref(/** @type {HTMLInputElement|null} */ (null)) // eslint-disable-line no-extra-parens
 		const exclude_input = ref(/** @type {HTMLInputElement|null} */ (null)) // eslint-disable-line no-extra-parens
 		const results_container = ref(/** @type {HTMLElement|null} */ (null)) // eslint-disable-line no-extra-parens
@@ -332,7 +332,7 @@ createApp({
 		const focus_search = () => search_input.value?.focus()
 
 		const on_keydown = (/** @type {KeyboardEvent} */ e) => {
-			const target = e.target instanceof HTMLInputElement ? e.target : null
+			const target = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ? e.target : null
 			if (e.altKey && (e.key === 'c' || e.key === 'C')) {
 				e.preventDefault()
 				toggle_case()
@@ -372,6 +372,9 @@ createApp({
 			const in_search = target === search_input.value
 			switch (e.key) {
 				case 'ArrowDown':
+					// in a multi-line query, only the last line's ArrowDown navigates history
+					if (in_search && target?.value.slice(target.selectionEnd ?? 0).includes('\n'))
+						break
 					e.preventDefault()
 					if (in_search)
 						search_hist.next()
@@ -379,6 +382,8 @@ createApp({
 						move(1)
 					break
 				case 'ArrowUp':
+					if (in_search && target?.value.slice(0, target.selectionStart ?? 0).includes('\n'))
+						break
 					e.preventDefault()
 					if (in_search)
 						search_hist.prev()
@@ -387,7 +392,10 @@ createApp({
 					break
 				case 'Enter':
 					e.preventDefault()
-					if (in_search)
+					if (in_search && target && (e.shiftKey || e.ctrlKey)) {
+						target.setRangeText('\n', target.selectionStart ?? 0, target.selectionEnd ?? 0, 'end')
+						target.dispatchEvent(new Event('input')) // updates v-model and runs the live search
+					} else if (in_search)
 						trigger_search_now()
 					else
 						activate()
@@ -436,11 +444,11 @@ createApp({
 		// Independent query histories (most-recent-first, de-duped, capped) for the search box and the
 		// include/exclude filters: Up/Down navigate older/newer, blur commits, typing exits navigation.
 		const HISTORY_MAX = 100
-		const move_cursor_end = (/** @type {HTMLInputElement|null} */ el) => nextTick(() => {
+		const move_cursor_end = (/** @type {HTMLInputElement|HTMLTextAreaElement|null} */ el) => nextTick(() => {
 			if (el)
 				el.setSelectionRange(el.value.length, el.value.length)
 		})
-		const make_history = (/** @type {string} */ storage_key, /** @type {import('vue').Ref<string>} */ value_ref, /** @type {() => HTMLInputElement|null} */ get_el) => {
+		const make_history = (/** @type {string} */ storage_key, /** @type {import('vue').Ref<string>} */ value_ref, /** @type {() => HTMLInputElement|HTMLTextAreaElement|null} */ get_el) => {
 			/** @type {string[]} */
 			let entries = []
 			try {
@@ -558,6 +566,19 @@ createApp({
 		}
 
 		watch(show_filters, (v) => localStorage.setItem('search_show_filters', v ? '1' : '0'))
+		// grow the search textarea with its (wrapped) content, up to 9 lines; scrolls beyond that
+		const autosize_search_input = () => {
+			const el = search_input.value
+			if (! el)
+				return
+			const style = getComputedStyle(el)
+			const chrome = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
+			el.style.height = '0px'
+			const content = el.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+			el.style.height = Math.min(content, 9 * parseFloat(style.lineHeight)) + chrome + 'px'
+		}
+		watch(search_query, autosize_search_input, { flush: 'post' })
+		window.addEventListener('resize', autosize_search_input)
 		// expanding/switching view re-creates the match rows; their highlight ranges must be rebuilt
 		watch([collapsed_files, dir_collapsed, view_mode], () => highlight_search_terms(), { deep: true, flush: 'post' })
 		watch(() => results.value.length, (len) =>
@@ -636,7 +657,9 @@ createApp({
 						}
 					})
 			} else {
-				const search_terms = q.split(/\s+/).filter(Boolean).map(t => cs ? t : t.toLowerCase())
+				// a multi-line query's preview row shows the block's first line, so highlight that line's text
+				const raw_terms = q.includes('\n') ? [q.split('\n').map(l => l.trim()).find(Boolean) || q] : q.split(/\s+/).filter(Boolean)
+				const search_terms = raw_terms.map(t => cs ? t : t.toLowerCase())
 				// Prefer the whole query as one run (terms in order, optional whitespace between); fall back to per-term.
 				const seq_re = new RegExp(search_terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), cs ? 'g' : 'gi')
 				line_elements.forEach(element => {
@@ -782,11 +805,19 @@ createApp({
 				}, highlight_search_terms)
 			} else if (message.type === 'nav')
 				nav(message.direction)
-			else if (message.type === 'focus_search')
+			else if (message.type === 'focus_search') {
+				// treated like typing: searches live, but only enters history on Enter/blur as usual
+				if (typeof message.query === 'string' && message.query !== search_query.value) {
+					search_query.value = message.query
+					on_search_input()
+				}
 				focus_search()
+				search_input.value?.select()
+			}
 		})
 		window.addEventListener('keydown', on_keydown)
 		onMounted(() => {
+			autosize_search_input()
 			search_input.value?.focus()
 			if (search_query.value.trim())
 				on_search_input()

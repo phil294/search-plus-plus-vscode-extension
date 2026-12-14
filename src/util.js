@@ -35,6 +35,10 @@ module.exports.is_deprioritized_path = (/** @type string */ p) => {
 	return false
 }
 
+/** Global regex matching a multi-line query literally, tolerating CRLF line endings in the searched text. */
+module.exports.block_regex = (/** @type string */ query, /** @type boolean */ case_sensitive) =>
+	new RegExp(query.replace(/\r\n/g, '\n').split('\n').map(l => l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\r?\\n'), case_sensitive ? 'g' : 'gi')
+
 /** Where a plain (non-regex) query matches in a line: the whole query as one in-order run (optional
  * whitespace between terms) if present, else the earliest single term; -1 if none. */
 module.exports.plain_match_index = (/** @type string */ text, /** @type string[] */ terms, /** @type boolean */ case_sensitive) => {

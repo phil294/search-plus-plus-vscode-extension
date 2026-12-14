@@ -1,9 +1,9 @@
 let path = require('path')
-const { mkdirSync, existsSync, rmSync } = require('fs')
+const { mkdirSync, existsSync, rmSync, readFileSync } = require('fs')
 const micromatch = require('micromatch')
 const { log_debug, log_info, log_error, log_warn } = require('./log')
 const { word_split_regex } = require('./global')
-const { line_preview, plain_match_index, is_deprioritized_path } = require('./util')
+const { line_preview, plain_match_index, is_deprioritized_path, block_regex } = require('./util')
 const BetterSqlite3 = require('better-sqlite3')
 
 // A single index_docs() call blocks the worker thread synchronously (better-sqlite3 is sync).
@@ -25,6 +25,8 @@ const MAX_FTS_TOKENS = 32
 const files_search_max_files = 200
 const files_search_max_lines_per_file = 10
 const files_search_budget_ms = 3000
+// search_block reads candidate files from disk; bounds how many it considers.
+const block_search_max_candidates = 2000
 
 // Heavy delete/insert churn (every branch switch re-indexes tens of thousands of files) piles freed
 // pages onto the freelist, and without auto_vacuum SQLite never hands them back to the OS — the file
@@ -625,6 +627,65 @@ module.exports.Indexer = class {
 		scan(phrase(driver))
 		let results = rank_files(by_path)
 		log_debug(`search_lines_in_files: ${Date.now() - start}ms, driver "${driver}", checked ${checked.size} files (${scanned_files} after path filter) -> ${results.length} files${has_more ? ' (truncated)' : ''}`)
+		return { results, has_more }
+	}
+
+	/** Multi-line literal search (the query contains newlines). The index stores lines separately and skips
+	 * lines under 3 chars, so it can't match a block itself: the block's rarest line picks candidate files
+	 * via the FTS, and the exact block is then confirmed against each file's current contents on disk. */
+	search_block(/** @type {string} */ query, /** @type {number} */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
+		let start = Date.now()
+		let case_sensitive = !! filter.case_sensitive
+		let lines = String(query).slice(0, MAX_QUERY_LEN).replace(/\r\n/g, '\n').split('\n')
+		let block_re = block_regex(lines.join('\n'), case_sensitive)
+		let phrase = (/** @type string */ t) => '"' + t.replace(/"/g, '""') + '"'
+		let counts = [...new Set(lines.map(l => l.trim()).filter(l => l.length >= 3))]
+			.map(t => ({ t, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [phrase(t)]).n) }))
+		if (! counts.length || counts.some(c => c.n === 0))
+			return { results: [], has_more: false }
+		let driver = counts.reduce((a, b) => b.n < a.n ? b : a).t
+		let path_ok = build_path_filter(filter)
+		let files = this.db.all('select distinct f.path as path from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.text match ? limit ?', [phrase(driver), block_search_max_candidates])
+			.map(r => String(r.path)).filter(p => path_ok(p))
+		/** @type {Map<string, {line_number:number, line_text:string, score:number}[]>} */
+		let by_path = new Map()
+		let total_matches = 0
+		let has_more = files.length >= block_search_max_candidates
+		for (let file_path of files) {
+			if (total_matches >= limit || Date.now() - start > files_search_budget_ms) {
+				has_more = true
+				break
+			}
+			let text
+			try {
+				text = readFileSync(file_path, 'utf8')
+			} catch {
+				continue // deleted since indexing
+			}
+			let matches = []
+			let line_no = 1
+			let counted_to = 0
+			block_re.lastIndex = 0
+			let m
+			while ((m = block_re.exec(text)) !== null && total_matches < limit) {
+				if (! m[0].length) {
+					block_re.lastIndex++
+					continue
+				}
+				for (let i = text.indexOf('\n', counted_to); i !== -1 && i < m.index; i = text.indexOf('\n', i + 1)) {
+					line_no++
+					counted_to = i + 1
+				}
+				let line_end = text.indexOf('\n', m.index)
+				let first_line = text.slice(counted_to, line_end === -1 ? text.length : line_end).replace(/\r$/, '')
+				matches.push({ line_number: line_no, line_text: line_preview(first_line, m.index - counted_to), score: 3e7 - Math.min(first_line.length, 9999) })
+				total_matches++
+			}
+			if (matches.length)
+				by_path.set(file_path, matches)
+		}
+		let results = rank_files(by_path)
+		log_debug(`search_block: ${Date.now() - start}ms, ${lines.length} lines, driver "${driver}", ${files.length} candidate files -> ${results.length} files, ${total_matches} matches${has_more ? ' (truncated)' : ''}`)
 		return { results, has_more }
 	}
 

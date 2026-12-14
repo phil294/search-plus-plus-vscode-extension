@@ -37,10 +37,28 @@
 			flex-direction: column;
 			height: 100vh;
 		}
-		input {
+		input, textarea {
 			/* TODO: */
 			font-family: 'Liberation Mono' !important;
     		font-size: 10px !important;
+		}
+		/* elements-lite's textfield.css only styles input.vscode-textfield; mirror it for the search textarea */
+		textarea.vscode-textfield {
+			background-color: var(--vscode-settings-textInputBackground);
+			border: 1px solid var(--vscode-settings-textInputBorder, var(--vscode-settings-textInputBackground));
+			border-radius: 2px;
+			color: var(--vscode-settings-textInputForeground);
+			font-weight: var(--vscode-font-weight);
+			outline: none;
+			padding-left: 4px;
+			margin: 0;
+		}
+		textarea.vscode-textfield:focus {
+			border-color: var(--vscode-focusBorder);
+		}
+		textarea.vscode-textfield::placeholder {
+			color: var(--vscode-input-placeholderForeground);
+			opacity: 1;
 		}
 		.search-container {
 			flex: none;
@@ -63,18 +81,23 @@
 		.search-input {
 			flex: 1;
 			min-width: 0;
-			height: 22px;
+			height: 22px; /* grown up to 9 lines by autosize_search_input() */
 			line-height: 16px;
 			padding-top: 2px;
 			padding-bottom: 2px;
 			padding-right: 58px !important;
-			text-overflow: ellipsis;
+			resize: none;
+			overflow-x: hidden;
+			overflow-y: auto;
+			box-sizing: border-box;
+			white-space: pre-wrap;
+			overflow-wrap: anywhere;
 		}
 		.input-actions {
 			position: absolute;
 			right: 2px;
 			top: 1px;
-			bottom: 1px;
+			height: 20px;
 			display: flex;
 			align-items: center;
 			gap: 2px;
@@ -288,7 +311,8 @@
 		<div class="search-container">
 			<div class="input-row">
 				<div class="search-input-wrap">
-					<input type="text" class="vscode-textfield search-input" v-model="search_query" @input="on_search_input" @blur="on_search_blur" placeholder="Search..." autocomplete="off" maxlength="1000" ref="search_input" />
+					<!-- textarea so multi-line queries work: Enter searches, Shift/Ctrl+Enter insert a newline -->
+					<textarea class="vscode-textfield search-input" v-model="search_query" @input="on_search_input" @blur="on_search_blur" placeholder="Search..." spellcheck="false" rows="1" maxlength="1000" ref="search_input"></textarea>
 					<div class="input-actions">
 						<button class="input-toggle" :class="{ active: case_sensitive }" @mousedown.prevent @click="toggle_case" title="Match Case (Alt+C)" tabindex="-1">Aa</button>
 						<button class="input-toggle" :class="{ active: use_regex }" @mousedown.prevent @click="toggle_regex" title="Use Regular Expression (Alt+R)" tabindex="-1">.*</button>

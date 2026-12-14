@@ -1,5 +1,5 @@
 let vscode = require('vscode')
-let { debounce, sleep, extract_required_literals, line_preview, plain_match_index } = require('./util')
+let { debounce, sleep, extract_required_literals, line_preview, plain_match_index, block_regex } = require('./util')
 const { makeRe } = require('micromatch')
 const { stat } = require('fs/promises')
 const { log_debug, log_info, log_error, log_warn, set_verbose } = require('./log')
@@ -31,6 +31,7 @@ function scan_open_documents(/** @type string */ query, /** @type {{regex:boolea
 		} catch {
 			return []
 		}
+	let block_re = ! regex && query.includes('\n') ? block_regex(query, case_sensitive) : null
 	let in_workspace = (/** @type string */ p) => roots.some(r => p === r || p.startsWith(r + '/'))
 	let results = []
 	let total = 0
@@ -50,19 +51,99 @@ function scan_open_documents(/** @type string */ query, /** @type {{regex:boolea
 				continue
 		}
 		let matches = []
-		for (let i = 0; i < lines.length && total < limit; i++) {
-			let line = lines[i] || ''
-			let hay = case_sensitive ? line : line.toLowerCase()
-			let hit = re ? re.test(line) : file_scope ? tokens.some(t => hay.includes(t)) : tokens.every(t => hay.includes(t))
-			if (! hit)
-				continue
-			matches.push({ line_number: i + 1, line_text: line_preview(line, re ? re.exec(line)?.index ?? -1 : plain_match_index(line, tokens, case_sensitive)) })
-			total++
-		}
+		if (block_re) {
+			let text = doc.getText()
+			block_re.lastIndex = 0
+			let m
+			while (total < limit && (m = block_re.exec(text)) !== null) {
+				let pos = doc.positionAt(m.index)
+				matches.push({ line_number: pos.line + 1, line_text: line_preview(doc.lineAt(pos.line).text, pos.character) })
+				total++
+			}
+		} else
+			for (let i = 0; i < lines.length && total < limit; i++) {
+				let line = lines[i] || ''
+				let hay = case_sensitive ? line : line.toLowerCase()
+				let hit = re ? re.test(line) : file_scope ? tokens.some(t => hay.includes(t)) : tokens.every(t => hay.includes(t))
+				if (! hit)
+					continue
+				matches.push({ line_number: i + 1, line_text: line_preview(line, re ? re.exec(line)?.index ?? -1 : plain_match_index(line, tokens, case_sensitive)) })
+				total++
+			}
 		if (matches.length)
 			results.push({ path: doc.uri.path, uri: doc.uri.toString(), matches })
 	}
 	return results
+}
+
+/** All matches of `search` in `doc` (like the built-in search highlights), plus the match to select on
+ * `target_line` (-1 = none). Plain queries only highlight lines that match as a whole (ALL terms, or ANY
+ * with file scope), so stray single terms elsewhere don't light up. */
+function compute_highlights(/** @type {vscode.TextDocument} */ doc, /** @type {SearchParams|null} */ search, /** @type number */ target_line) {
+	/** @type {vscode.Range[]} */
+	let ranges = []
+	/** @type {vscode.Range|null} */
+	let selection = null
+	let q = (search?.query || '').trim()
+	let case_sensitive = !! search?.case_sensitive
+	if (! q)
+		return { ranges, selection }
+	if (! search?.regex && q.includes('\n')) {
+		let full = doc.getText()
+		let block_re = block_regex(search?.query || '', case_sensitive)
+		let m
+		while ((m = block_re.exec(full)) !== null && m[0].length) {
+			let range = new vscode.Range(doc.positionAt(m.index), doc.positionAt(m.index + m[0].length))
+			ranges.push(range)
+			if (! selection && range.start.line === target_line)
+				selection = range
+		}
+	} else if (search?.regex) {
+		let re = null
+		try {
+			re = new RegExp(q, case_sensitive ? 'g' : 'gi')
+		} catch {
+			return { ranges, selection } // invalid regex: no highlight
+		}
+		let full = doc.getText()
+		let m
+		while ((m = re.exec(full)) !== null) {
+			if (m.index === re.lastIndex)
+				re.lastIndex++ // don't loop forever on a zero-width match
+			if (! m[0].length)
+				continue
+			let range = new vscode.Range(doc.positionAt(m.index), doc.positionAt(m.index + m[0].length))
+			ranges.push(range)
+			if (! selection && range.start.line === target_line)
+				selection = range
+			if (ranges.length > 100000)
+				break
+		}
+	} else {
+		let terms = q.split(/\s+/).filter(Boolean).map(t => case_sensitive ? t : t.toLowerCase())
+		// Prefer the whole query as one run (terms in order, optional whitespace between); fall back to per-term.
+		let seq_re = new RegExp(terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? 'g' : 'gi')
+		for (let ln = 0; ln < doc.lineCount; ln++) {
+			let text = doc.lineAt(ln).text
+			let hay = case_sensitive ? text : text.toLowerCase()
+			if (! (search?.file_scope ? terms.some(t => hay.includes(t)) : terms.every(t => hay.includes(t))))
+				continue
+			let seq = [...text.matchAll(seq_re)]
+			/** @type {vscode.Range[]} */
+			let line_ranges = []
+			if (seq.length)
+				line_ranges = seq.map(m => new vscode.Range(ln, m.index, ln, m.index + m[0].length))
+			else
+				for (let term of terms)
+					for (let idx = hay.indexOf(term); idx !== -1; idx = hay.indexOf(term, idx + term.length))
+						line_ranges.push(new vscode.Range(ln, idx, ln, idx + term.length))
+			if (ln === target_line && line_ranges.length)
+				// the sequential match, else the leftmost term
+				selection = seq.length ? line_ranges[0] || null : line_ranges.reduce((a, b) => b.start.character < a.start.character ? b : a)
+			ranges.push(...line_ranges)
+		}
+	}
+	return { ranges, selection }
 }
 
 // Shortest word prefix we run word-autocomplete for. Below this, a `prefix*` index scan matches a huge
@@ -401,6 +482,24 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		overviewRulerLane: vscode.OverviewRulerLane.Center,
 	})
 	context.subscriptions.push(match_highlight_decoration)
+	// While the Search++ view is visible, every visible editor shows the current query's matches (updated
+	// as you type, switch editors or edit); hiding the view or clearing the query removes them.
+	let highlight_visible_editors = () => {
+		let active = !! webview?.visible && !! last_search?.query?.trim()
+		for (let editor of vscode.window.visibleTextEditors)
+			editor.setDecorations(match_highlight_decoration, active ? compute_highlights(editor.document, last_search, -1).ranges : [])
+	}
+	/** @type {NodeJS.Timeout|undefined} */
+	let highlight_edit_timer
+	context.subscriptions.push(
+		vscode.window.onDidChangeVisibleTextEditors(highlight_visible_editors),
+		vscode.workspace.onDidChangeTextDocument(e => {
+			if (! vscode.window.visibleTextEditors.some(ed => ed.document === e.document))
+				return
+			clearTimeout(highlight_edit_timer)
+			highlight_edit_timer = setTimeout(highlight_visible_editors, 300)
+		}),
+	)
 	// Runs the current search and posts the outcome. `type` is 'results' for a fresh search (webview
 	// replaces its list) or 'results_live' for an in-place update after the index changed. The line index
 	// resolves matches (file + line number + preview) in a single DB query with no file reads, so the
@@ -444,7 +543,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					},
 				})
 			}
-		} else if (params.file_scope)
+		} else if (params.query.includes('\n'))
+			found = await indexer_client.search_block(params.query, 1000, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
+		else if (params.file_scope)
 			found = await indexer_client.search_lines_in_files(params.query, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
 		else
 			found = await indexer_client.search_lines(params.query, 1000, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
@@ -500,6 +601,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	context.subscriptions.push(vscode.window.registerWebviewViewProvider(EXT_ID, {
 		resolveWebviewView(/** @type {vscode.WebviewView} */ webview_view) {
 			webview = webview_view
+			webview_view.onDidChangeVisibility(highlight_visible_editors)
 			webview_view.webview.options = {
 				enableScripts: true,
 				localResourceRoots: [
@@ -513,6 +615,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			webview_view.webview.onDidReceiveMessage(async (message) => {
 				if (message.type === 'search') {
 					last_search = { query: message.query, include: message.include, exclude: message.exclude, case_sensitive: !! message.case_sensitive, regex: !! message.regex, file_scope: !! message.file_scope }
+					highlight_visible_editors()
 					if (! message.query?.trim()) {
 						search_gen++ // cancel any in-flight phase-2 from a previous query
 						pending_search = null // drop any queued search; we're clearing
@@ -533,84 +636,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					if (! message.line_number)
 						return
 					let line = message.line_number - 1
-					let q = (last_search?.query || '').trim()
-					// case sensitivity of highlighting follows the search's explicit toggle
-					let case_sensitive = !! last_search?.case_sensitive
-					// highlight every match across the file (like the built-in search) and preselect the first
-					// match on the target line; regex and literal modes fill the same ranges/col/len.
-					let ranges = []
-					let col = -1
-					let len = 0
-					if (last_search?.regex && q) {
-						let re = null
-						try {
-							re = new RegExp(q, case_sensitive ? 'g' : 'gi')
-						} catch {
-							/* invalid regex: no highlight */
-						}
-						if (re) {
-							let full = editor.document.getText()
-							let m
-							let guard = 0
-							while ((m = re.exec(full)) !== null) {
-								if (m.index === re.lastIndex)
-									re.lastIndex++ // don't loop forever on a zero-width match
-								if (m[0].length) {
-									ranges.push(new vscode.Range(editor.document.positionAt(m.index), editor.document.positionAt(m.index + m[0].length)))
-									if (++guard > 100000)
-										break
-								}
-							}
-							let line_match = new RegExp(q, case_sensitive ? '' : 'i').exec(editor.document.lineAt(line).text)
-							if (line_match && line_match[0].length) {
-								col = line_match.index
-								len = line_match[0].length
-							}
-						}
-					} else if (q) {
-						let terms = q.split(/\s+/).filter(Boolean).map(t => case_sensitive ? t : t.toLowerCase())
-						// Plain search matches a line containing ALL terms (AND; with file scope: ANY term), so only highlight
-						// terms on lines that actually match — a global per-term scan lit up every stray `>` or `0`.
-						let doc = editor.document
-						// Prefer the whole query as one run (terms in order, optional whitespace between); fall back to per-term.
-						let seq_re = new RegExp(terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? 'g' : 'gi')
-						for (let ln = 0; ln < doc.lineCount; ln++) {
-							let text = doc.lineAt(ln).text
-							let hay = case_sensitive ? text : text.toLowerCase()
-							if (! (last_search?.file_scope ? terms.some(t => hay.includes(t)) : terms.every(t => hay.includes(t))))
-								continue
-							let seq = [...text.matchAll(seq_re)]
-							if (seq.length) {
-								for (let m of seq)
-									ranges.push(new vscode.Range(ln, m.index, ln, m.index + m[0].length))
-								if (ln === line) {
-									col = /** @type {number} */ (seq[0]?.index) // eslint-disable-line no-extra-parens
-									len = seq[0]?.[0].length || 0
-								}
-								continue
-							}
-							for (let term of terms) {
-								let idx = 0
-								while ((idx = hay.indexOf(term, idx)) !== -1) {
-									ranges.push(new vscode.Range(ln, idx, ln, idx + term.length))
-									idx += term.length
-								}
-							}
-						}
-						let line_text = case_sensitive ? editor.document.lineAt(line).text : editor.document.lineAt(line).text.toLowerCase()
-						if (col === -1)
-							for (let term of terms) {
-								let c = line_text.indexOf(term)
-								if (c !== -1 && (col === -1 || c < col)) {
-									col = c
-									len = term.length
-								}
-							}
-					}
+					let { ranges, selection: target } = compute_highlights(editor.document, last_search, line)
 					editor.setDecorations(match_highlight_decoration, ranges)
-					let selection = col === -1
-						? new vscode.Selection(line, 0, line, 0)
-						: new vscode.Selection(line, col, line, col + len)
+					let selection = target
+						? new vscode.Selection(target.start, target.end)
+						: new vscode.Selection(line, 0, line, 0)
 					editor.selection = selection
 					editor.revealRange(new vscode.Range(selection.start, selection.end), vscode.TextEditorRevealType.InCenter)
 				}
@@ -718,9 +748,14 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand('search++.search', async () => {
+			// like the built-in search, seed with the selection (read before focus moves to the view)
+			let editor = vscode.window.activeTextEditor
+			let selection = editor && ! editor.selection.isEmpty
+				? editor.document.getText(editor.selection).replace(/\r\n/g, '\n').slice(0, 1000)
+				: ''
 			// reveal & focus the Search++ view, then focus its input box
 			await vscode.commands.executeCommand('search++.focus').then(undefined, () => {})
-			webview?.webview.postMessage({ type: 'focus_search' })
+			webview?.webview.postMessage({ type: 'focus_search', query: selection.trim() ? selection : undefined })
 		}),
 		vscode.commands.registerCommand('search++.filePicker', () =>
 			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri })),

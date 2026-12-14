@@ -116,31 +116,42 @@ createApp({
 				}
 				curr.files.push({ fi })
 			})
+			// Compact folders: a dir without files of its own and exactly ONE subdir merges with it
+			// (`a / b / c`); dirs with several subdirs stay as a shared parent so siblings nest under it.
 			const unify = (/** @type {TreeNode} */ node) => {
-				let modified = true
-				while (modified) {
-					modified = false
-					for (const [k, child] of Object.entries(node.dirs))
-						if (! child.files.length) {
-							for (const gc of Object.values(child.dirs)) {
-								gc.label = child.label + ' / ' + gc.label
-								node.dirs[gc.label] = gc
-							}
-							delete node.dirs[k]
-							modified = true
-						} else
-							unify(child)
+				for (const child of Object.values(node.dirs)) {
+					while (! child.files.length) {
+						const subs = Object.values(child.dirs)
+						const only = subs.length === 1 ? subs[0] : undefined
+						if (! only)
+							break
+						child.label += ' / ' + only.label
+						child.key = only.key // collapse state follows the full path of the merged chain
+						child.dirs = only.dirs
+						child.files = only.files
+					}
+					unify(child)
 				}
 			}
 			unify(root)
+			// The root itself isn't rendered, so a sole top-level dir (e.g. the only workspace folder) would be a
+			// header level without files; start the tree at that dir's contents instead.
+			let top = root
+			while (! top.files.length) {
+				const subs = Object.values(top.dirs)
+				const only = subs.length === 1 ? subs[0] : undefined
+				if (! only)
+					break
+				top = only
+			}
 			// results arrive relevance-ranked (fi = rank); a dir ranks as its best file
 			/** @returns {number} */
 			const set_rank = (/** @type {TreeNode} */ node) => {
 				node.rank = Math.min(...node.files.map(f => f.fi), ...Object.values(node.dirs).map(set_rank))
 				return node.rank
 			}
-			set_rank(root)
-			return root
+			set_rank(top)
+			return top
 		})
 
 		// A flat, ordered list of the currently-visible navigable rows (dir headers, file headers
@@ -569,16 +580,26 @@ createApp({
 		// grow the search textarea with its (wrapped) content, up to 9 lines; scrolls beyond that
 		const autosize_search_input = () => {
 			const el = search_input.value
-			if (! el)
+			// not laid out (view hidden): scrollHeight would be 0 and collapse the box; re-run once it has a width
+			if (! el || ! el.clientWidth)
 				return
 			const style = getComputedStyle(el)
 			const chrome = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
+			const line = parseFloat(style.lineHeight)
 			el.style.height = '0px'
 			const content = el.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
-			el.style.height = Math.min(content, 9 * parseFloat(style.lineHeight)) + chrome + 'px'
+			el.style.height = Math.max(line, Math.min(content, 9 * line)) + chrome + 'px'
 		}
 		watch(search_query, autosize_search_input, { flush: 'post' })
-		window.addEventListener('resize', autosize_search_input)
+		// re-measure when the width changes (sidebar resize, or the view becoming visible after being hidden)
+		let search_input_width = 0
+		const search_input_resize = new ResizeObserver(() => {
+			const w = search_input.value?.clientWidth || 0
+			if (w === search_input_width)
+				return
+			search_input_width = w
+			autosize_search_input()
+		})
 		// expanding/switching view re-creates the match rows; their highlight ranges must be rebuilt
 		watch([collapsed_files, dir_collapsed, view_mode], () => highlight_search_terms(), { deep: true, flush: 'post' })
 		watch(() => results.value.length, (len) =>
@@ -806,17 +827,23 @@ createApp({
 			} else if (message.type === 'nav')
 				nav(message.direction)
 			else if (message.type === 'focus_search') {
-				// treated like typing: searches live, but only enters history on Enter/blur as usual
-				if (typeof message.query === 'string' && message.query !== search_query.value) {
-					search_query.value = message.query
-					on_search_input()
-				}
 				focus_search()
-				search_input.value?.select()
+				if (typeof message.query === 'string') {
+					// editor selection: replaces the query (treated like typing: searches live, but only enters
+					// history on Enter/blur as usual); caret at the end, nothing selected
+					if (message.query !== search_query.value) {
+						search_query.value = message.query
+						on_search_input()
+					}
+					move_cursor_end(search_input.value)
+				} else
+					search_input.value?.select()
 			}
 		})
 		window.addEventListener('keydown', on_keydown)
 		onMounted(() => {
+			if (search_input.value)
+				search_input_resize.observe(search_input.value)
 			autosize_search_input()
 			search_input.value?.focus()
 			if (search_query.value.trim())

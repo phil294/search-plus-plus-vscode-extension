@@ -4,6 +4,12 @@ Entries usually sorted by importance.
 
 <!-- CHANGELOG_PLACEHOLDER -->
 
+### v0.0.14 2026-12-14
+
+- [`fef7e2b`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/fef7e2b) File picker startup speed
+- [`511ff47`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/511ff47) Multi line search and live update highlights
+- [`227d402`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/227d402) Fix search results tree nesting
+
 ### v0.0.13 2026-12-07
 
 - [`e2a2433`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/e2a2433) Add new "Open Recently Modified File" and "Open Recently Modified File (with ignored)" commands

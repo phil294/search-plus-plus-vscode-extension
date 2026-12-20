@@ -9,6 +9,13 @@ An instant, word-based full text search (FTS) for
 1. Autocomplete, and
 1. Go to Definition.
 
+...backed by
+
+1. file contents and
+1. full Git history
+
+of all files and repos in your workspace.
+
 | Default, slow | Search++, fast |
 | --- | --- |
 | ![stock search, taking 7 seconds to yield 83 results](./demo/stock-search.gif) | ![search++ search, yielding the same results with no delay at all](./demo/fast-search.gif) |
@@ -52,6 +59,8 @@ Or if you want to revert some overrides, prefix with `-`, like
 
 Fast, and supports searching for multiple terms that don't need to be next to each other. For example, searching for `foo bar` will yield file results containing `bar some foo`.
 
+Also returns indexed results for the entire file contents history in your git repos.
+
 Options for search case in/sensitive, regex search and full file match mode. Regex applies fast pre-filtering if possible, and otherwise falls back to VSCode's bundled ripgrep.
 
 Needs at least one of the search terms to consist of 3 letters or more.
@@ -71,6 +80,8 @@ Also supports `:123` line number prefixes.
 Prefix `@`: Searches text in current file. Like normal symbol lookup, but plain text based.
 
 Prefix `#`: Go to text in workspace. Workspace-wide text search. Also available via Ctrl+T, see below.
+
+With `"search++.combinedFilePicker": true`, the file picker also contains text content matches.
 
 Does *not* support running commands with `>` or keywords like `debug` or `ext` yet. Use the normal picker / command input for that.
 
@@ -123,6 +134,10 @@ A file is considered indexable if...
 - it doesn't exceed `"search++.maxIndexSizeMb"` MiBs (default `20`)
 - its average line length doesn't exceed `"search++.maxAverageLineLength"` (default `300`)
 
+The git history on the other hand is indexed separately in the background at low CPU/IO priority into `index6-vcs-history.db` next to the main index, in three steps: commit messages and stashes, unmerged branches compared to the default branch, and commit diffs. The entire history is indexed from the very first commit, which can take a while on huge repositories: roughly 20-45ms per commit and 1s per unmerged branch. Like the main index, it resumes after a restart and afterwards only picks up new commits, branches and stashes. Status bar says e.g. `Indexing(git) 2/3 40%`. The index file is never deleted, not even by "Rebuild Index". Old commits are never re-scanned, so in the edge case of rewriting history this can result in mismatching data. The index will very roughly take up ~50% of the size of the `.git` folders of your repositories.
+
+Click on either status bar item for details such as elapsed and remaining time and the database size and location.
+
 ## Configuration
 
 The defaults should work fine in most cases, but a few things can be configured.
@@ -164,6 +179,16 @@ The defaults should work fine in most cases, but a few things can be configured.
       "type": "number",
       "default": 300,
       "markdownDescription": "Skip indexing files whose average line length exceeds this. They still stay listed in the file picker. Applies to newly added/changed files only. You can run \"Search++: Rebuild Index\" to refresh the index. This setting comes mostly into play when you have e.g. minified JS bundles in your project and either have them tracked in Git or set useIgnoreFiles:false, and not excluded with any of the exclude settings (see Readme)."
+   },
+   "search++.gitHistory": {
+      "type": "boolean",
+      "default": true,
+      "markdownDescription": "Also index and search the git history (deleted lines and files, commit messages, stashes, code on unmerged branches). Disabling stops any running history indexing and hides history results; the history index itself is kept."
+   },
+   "search++.combinedFilePicker": {
+      "type": "boolean",
+      "default": false,
+      "markdownDescription": "Also show the workspace text matches of Go to Text in Workspace (Ctrl+T) in the file picker (Ctrl+P), below the file results."
    }
 }
 ```

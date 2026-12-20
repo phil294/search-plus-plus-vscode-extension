@@ -896,3 +896,12 @@ function build_path_filter(/** @type {{include?:string[], exclude?:string[], roo
 		return ok
 	}
 }
+
+// shared with the VCS history index (vcs-history.js) so both rank and filter identically
+module.exports.Db = Db
+module.exports.build_fts_query = build_fts_query
+module.exports.build_path_filter = build_path_filter
+module.exports.line_score = line_score
+module.exports.rank_files = rank_files
+module.exports.MAX_QUERY_LEN = MAX_QUERY_LEN
+module.exports.MAX_FTS_TOKENS = MAX_FTS_TOKENS

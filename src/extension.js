@@ -9,7 +9,11 @@ const { find_files, find_indexed_paths, ripgrep_search_lines } = require('./find
 const { show_file_picker, show_recently_modified, mark_file_list_stale, prefetch_default_order } = require('./file-picker')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
 const { RecencyStore } = require('./recency')
-const { readFileSync } = require('fs')
+const { readFileSync, statSync } = require('fs')
+const { execFile } = require('child_process')
+const path = require('path')
+const { VCS_SCHEME, short_hash, format_date, vcs_label, revision_uri, revision_language, commit_uri } = require('./vcs-ui')
+const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
 
 /** @typedef {import('./indexer').IndexDoc} IndexDoc */
 /** @typedef {import('./indexer').FileMeta} FileMeta */
@@ -150,6 +154,110 @@ function compute_highlights(/** @type {vscode.TextDocument} */ doc, /** @type {S
 // slice of the vocabulary (slow, blocks the single worker thread) while being barely useful.
 const min_completion_prefix_length = 3
 
+// Up-front duration estimates: if a (re)index is expected to take longer than long_task_notice_ms, the
+// user gets a notice. Per-file from the README's ~5ms; per-commit measured on gastronovi with 0.5x throttling
+// (2.15s per 50-commit batch; navi's lighter commits ~half that), per-branch scaled from navi's 3x-sleep run.
+const index_ms_per_file_estimate = 5
+const vcs_ms_per_commit_estimate = 45
+const vcs_ms_per_branch_estimate = 1000
+const long_task_notice_ms = 5 * 60 * 1000
+
+function format_duration(/** @type number */ ms) {
+	let s = Math.max(0, Math.round(ms / 1000))
+	if (s < 60)
+		return s + 's'
+	let m = Math.floor(s / 60)
+	if (m < 60)
+		return `${m}m ${s % 60}s`
+	return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+function format_bytes(/** @type number */ b) {
+	return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GiB' : (b / 1048576).toFixed(1) + ' MiB'
+}
+
+/** size of a db file incl. its WAL; 0 if missing */
+function file_size(/** @type string */ p) {
+	let size = 0
+	for (let suffix of ['', '-wal'])
+		try {
+			size += statSync(p + suffix).size
+		} catch {}
+	return size
+}
+
+/** Progress rate over the last few minutes only, so a pause (e.g. a suspended VM) doesn't skew estimates forever. */
+function recent_rate(window_ms = 5 * 60 * 1000) {
+	/** @type {{t:number, done:number}[]} */
+	let samples = []
+	return {
+		add(/** @type number */ done) {
+			let now = Date.now()
+			if (done < (samples.at(-1)?.done ?? 0)) // new step / restart
+				samples = []
+			samples.push({ t: now, done })
+			while (samples.length > 1 && now - (samples[0]?.t ?? now) > window_ms)
+				samples.shift()
+		},
+		reset() {
+			samples = []
+		},
+		/** units per ms; 0 while there's too little recent progress to tell */
+		get() {
+			let first = samples[0]
+			let last = samples.at(-1)
+			if (! first || ! last || last.t - first.t < 15000 || last.done <= first.done)
+				return 0
+			return (last.done - first.done) / (last.t - first.t)
+		},
+	}
+}
+
+/** Throttled status bar text/tooltip: every update re-renders an open hover, which flashes. `set` applies the
+ * text at most every `text_ms` and the (lazily built) tooltip at most every `tooltip_ms`; `now` applies at once. */
+function throttled_status(/** @type {vscode.StatusBarItem} */ item, text_ms = 2000, tooltip_ms = 10000) {
+	let pending_text = ''
+	/** @type {(() => string)|null} */
+	let tooltip_fn = null
+	let last_text_at = 0
+	let last_tooltip_at = 0
+	/** @type {ReturnType<typeof setTimeout>|null} */
+	let timer = null
+	let apply = () => {
+		timer = null
+		let now = Date.now()
+		last_text_at = now
+		if (item.text !== pending_text)
+			item.text = pending_text
+		if (tooltip_fn && now - last_tooltip_at >= tooltip_ms) {
+			last_tooltip_at = now
+			let tooltip = tooltip_fn()
+			if (item.tooltip !== tooltip)
+				item.tooltip = tooltip
+		}
+	}
+	let cancel = () => {
+		if (timer)
+			clearTimeout(timer)
+		timer = null
+	}
+	return {
+		set(/** @type string */ text, /** @type {(() => string)|null} */ tooltip = null) {
+			pending_text = text
+			tooltip_fn = tooltip
+			timer ??= setTimeout(apply, Math.max(0, last_text_at + text_ms - Date.now()))
+		},
+		now(/** @type string */ text, /** @type {(() => string)|null} */ tooltip = null) {
+			cancel()
+			pending_text = text
+			tooltip_fn = tooltip
+			last_tooltip_at = 0
+			apply()
+		},
+		cancel,
+	}
+}
+
 process.on('unhandledRejection', (/** @type any */ err) => {
 	// Process-global: VS Code runs all extensions in one host, so this also catches rejections from
 	// other extensions (e.g. the built-in Git extension's IsInSubmodule errors). Those never touch our
@@ -182,11 +290,22 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		}
 	}
 
+	// assigned once the git history section below has set up its status bar (worker messages arrive later)
+	/** @type {(p:import('./indexer-client').VcsProgress)=>void} */
+	let on_vcs_progress = () => {}
+	/** @type {(p:{remaining:number, remaining_branches:number, total:number})=>void} */
+	let on_vcs_start = () => {}
+	let on_vcs_setting_changed = () => {}
+	let main_db_path = path.join(context.storageUri.fsPath, 'index', 'index6.db')
+
 	let indexer_client = new IndexerClient(context, {
 		storage_path: context.storageUri.fsPath,
 		verbose: initial_verbose,
 		index_params: get_index_params(),
 		on_progress: (/** @type number? */ p) => on_index_queue_progress(p),
+		on_index_start: (/** @type number */ files) => on_index_start(files),
+		on_vcs_progress: (/** @type {import('./indexer-client').VcsProgress} */ p) => on_vcs_progress(p),
+		on_vcs_start: (/** @type {{remaining:number, remaining_branches:number, total:number}} */ p) => on_vcs_start(p),
 	})
 	context.subscriptions.push({ dispose: () => indexer_client.dispose() })
 
@@ -266,8 +385,54 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	/** @type {Set<string>} */
 	let name_only_paths = new Set()
 
-	let on_index_queue_progress = (/** @type number? */ p) =>
-		status_bar_item_command.text = p == null ? '' : `$(search-fuzzy) 3/3 Indexing ${Math.round(p * 100)}%`
+	let on_index_queue_progress = (/** @type number? */ p) => {
+		if (p == null) {
+			index_status.phase = ''
+			main_status.now('')
+			return
+		}
+		index_status.progress = p
+		index_rate.add(p)
+		main_status.set(`$(search-fuzzy) 3/3 Indexing ${Math.round(p * 100)}%`, index_status_details)
+	}
+	// What the main indexing is doing, for the status bar tooltip / click details and the up-front estimate.
+	let index_status = { phase: '', started_at: 0, phase_started_at: 0, files: 0, progress: 0 }
+	let index_rate = recent_rate()
+	let set_index_phase = (/** @type string */ phase) => {
+		index_status.phase = phase
+		index_status.phase_started_at = Date.now()
+		index_status.progress = 0
+		index_rate.reset()
+	}
+	let on_index_start = (/** @type number */ files) => {
+		set_index_phase('3/3 Indexing file contents')
+		index_status.files = files
+		let estimate_ms = files * index_ms_per_file_estimate
+		if (estimate_ms > long_task_notice_ms)
+			vscode.window.showInformationMessage(`Search++: indexing ${files.toLocaleString()} files will take about ${format_duration(estimate_ms)}. Search results fill in as it goes. Click on the status bar for more infos.`)
+	}
+	let index_status_details = () => {
+		let now = Date.now()
+		let lines = ['Search++ — workspace index', '']
+		if (! index_status.phase)
+			lines.push('Idle: the index is up to date and kept in sync with file changes.')
+		else {
+			lines.push('Current step: ' + index_status.phase)
+			if (index_status.phase.startsWith('3/3')) {
+				lines.push(`Files to (re)index: ${index_status.files.toLocaleString()}`)
+				lines.push(`Progress: ${Math.round(index_status.progress * 100)}%`)
+				let rate = index_rate.get()
+				let remaining = rate > 0
+					? (1 - index_status.progress) / rate
+					: index_status.files * (1 - index_status.progress) * index_ms_per_file_estimate
+				lines.push('Remaining (estimated): ' + format_duration(remaining))
+			}
+			lines.push('Elapsed: ' + format_duration(now - index_status.started_at))
+			lines.push('', 'Steps: 1/3 listing files (ripgrep), 2/3 checking modification times, 3/3 indexing new/changed file contents. Interrupted indexing resumes after a restart.')
+		}
+		lines.push('', `Index database: ${main_db_path} (${format_bytes(file_size(main_db_path))})`)
+		return lines.join('\n')
+	}
 
 	let is_scanning = false
 	let indexing_in_flight = false // true while a sync_files drain runs in the worker
@@ -288,7 +453,10 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		is_scanning = true
 		let start = Date.now()
 		log_debug('scanning...')
-		status_bar_item_command.text = '$(search-fuzzy) 1/3 Listing'
+		index_status.started_at = start
+		set_index_phase('1/3 Listing files')
+		indexer_client.vcs_set_paused(true).catch(() => {}) // git history indexing yields to the workspace index
+		main_status.now('$(search-fuzzy) 1/3 Listing', index_status_details)
 		let exclude_patterns = get_exclude_patterns()
 		log_debug('exclude_patterns', exclude_patterns)
 		let new_files
@@ -296,7 +464,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			new_files = await find_files({ excludes: exclude_patterns })
 		} catch (e) {
 			is_scanning = false
-			status_bar_item_command.text = ''
+			main_status.now('')
+			index_status.phase = ''
+			indexer_client.vcs_set_paused(false).catch(() => {})
 			return log_error('Scanning (ripgrep) failed: ' + (e.message || e))
 		}
 		log_debug('stat files...')
@@ -311,7 +481,8 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		const stat_chunk_size = 1000
 		let last_stat_pause = Date.now()
 		let last_stat_progress = Date.now()
-		status_bar_item_command.text = '$(search-fuzzy) 2/3 Scanning 0%'
+		set_index_phase('2/3 Checking file modification times')
+		main_status.now('$(search-fuzzy) 2/3 Scanning 0%', index_status_details)
 		for (let i = 0; i < new_files.length; i += stat_chunk_size) {
 			let metas = await Promise.all(new_files.slice(i, i + stat_chunk_size)
 				.map(f => uri_to_file_meta(f.uri, f.index_content).catch(() => null))) // file may vanish between listing and stat
@@ -320,7 +491,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					new_file_metas.push(m)
 			if (Date.now() - last_stat_progress > 250) {
 				let frac = (i + stat_chunk_size) / new_files.length
-				status_bar_item_command.text = `$(search-fuzzy) 2/3 Scanning ${Math.min(100, Math.round(frac * 100))}%`
+				main_status.set(`$(search-fuzzy) 2/3 Scanning ${Math.min(100, Math.round(frac * 100))}%`, index_status_details)
 				last_stat_progress = Date.now()
 			}
 			if (Date.now() - last_stat_pause > 90) {
@@ -329,7 +500,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			}
 		}
 
-		status_bar_item_command.text = ''
+		main_status.now('')
 		log_debug(`scanning took ${(Date.now() - start) / 1000} seconds`)
 		is_scanning = false
 		// The worker owns the index: it diffs the new file set against what's stored, (re)indexes
@@ -340,6 +511,8 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			.catch((/** @type any */ e) => log_error('sync_files failed', e))
 			.finally(() => {
 				indexing_in_flight = false
+				index_status.phase = ''
+				indexer_client.vcs_set_paused(false).catch(() => {})
 				if (rescan_after_indexing) {
 					rescan_after_indexing = false
 					scan_debounced()
@@ -447,6 +620,8 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	vscode.workspace.onDidChangeConfiguration((event) => {
 		if (event.affectsConfiguration('search++.verboseLogging'))
 			update_verbose()
+		if (event.affectsConfiguration('search++.gitHistory'))
+			on_vcs_setting_changed()
 		if (event.affectsConfiguration('search++.maxIndexSizeMb') ||
 			event.affectsConfiguration('search++.maxAverageLineLength'))
 			// applied to newly added/changed files only; existing files keep their current state until a
@@ -561,14 +736,71 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 				by_path.set(d.path, d)
 			merged = [...by_path.values()]
 		}
+		let current = merged.map(r => ({ ...r, icon: icon_file_name(r.path) }))
+		// Git history goes in a second pass so current results never wait for it. Multi-line and
+		// terms-anywhere-in-file queries have no history counterpart (history isn't stored as whole files).
+		let with_history = vcs_enabled() && ! params.query.includes('\n') && ! (params.file_scope && ! params.regex)
+		// an in-place live refresh only keeps rows it receives, so it must get current + history in one message
+		if (! with_history || type !== 'results_live')
+			webview?.webview.postMessage({
+				type,
+				phase: with_history ? 'partial' : 'lines',
+				query: params.query,
+				has_more: found.has_more,
+				results: current,
+				workspace_folders,
+			})
+		if (! with_history)
+			return
+		let history = await search_history(params, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
+		if (gen !== search_gen)
+			return
 		webview?.webview.postMessage({
 			type,
 			phase: 'lines',
 			query: params.query,
 			has_more: found.has_more,
-			results: merged.map(r => ({ ...r, icon: icon_file_name(r.path) })),
+			results: [...current, ...history],
 			workspace_folders,
 		})
+	}
+	/** History results shaped for the webview: files of deleted lines (each line opens its own revision)
+	 * and commits/stashes (one row each, matches = message lines). Errors never affect current results. */
+	let search_history = async (/** @type {SearchParams} */ params, /** @type {{include:string[], exclude:string[], roots:string[], case_sensitive:boolean}} */ filter) => {
+		try {
+			let literals = params.regex ? extract_required_literals(params.query) : []
+			if (params.regex && ! literals.length)
+				return []
+			let [lines, commits] = await Promise.all([
+				params.regex
+					? indexer_client.history_search_lines_regex(params.query, filter.case_sensitive, literals, 300, filter)
+					: indexer_client.history_search_lines(params.query, 300, filter),
+				indexer_client.history_search_commits(params.query, 100, { case_sensitive: filter.case_sensitive, regex: !! params.regex, literals, roots: filter.roots }),
+			])
+			return [
+				...lines.results.map(r => ({
+					path: r.path,
+					source: 'history',
+					icon: icon_file_name(r.path),
+					matches: r.matches.map(m => ({ line_number: m.line_number, line_text: m.line_text, vcs_label: vcs_label(m.vcs), vcs_kind: m.vcs.kind === KIND_STASH ? 'stash' : m.vcs.kind === KIND_BRANCH ? 'branch' : 'deleted', uri: revision_uri(m.vcs, r.path).toString() })),
+				})),
+				...commits.map(c => {
+					let uri = commit_uri(c.git_dir, c.hash, c.subject).toString()
+					return {
+						path: 'commit:' + c.hash,
+						source: 'commit',
+						label: `[${short_hash(c.hash)} at ${format_date(c.date)}] ${c.subject}`,
+						description: c.kind === KIND_STASH ? `${c.author} \u2022 ${c.ref || 'stash'}` : c.author,
+						stash: c.kind === KIND_STASH,
+						uri,
+						matches: c.matches.map(m => ({ ...m, uri })),
+					}
+				}),
+			]
+		} catch (e) {
+			log_error('git history search failed', e)
+			return []
+		}
 	}
 	// Latest-wins single-flight for searches. better-sqlite3 runs each query synchronously on the reader
 	// worker, so firing a search per keystroke queues slow (cold-index) queries the user has already typed
@@ -649,10 +881,209 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	}, { webviewOptions: { retainContextWhenHidden: true } }))
 
 	let status_bar_item_command = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left)
-	// status_bar_item_command.command = START_CMD
 	context.subscriptions.push(status_bar_item_command)
 	status_bar_item_command.tooltip = 'Search++ extension'
+	status_bar_item_command.command = 'search++.showIndexStatus'
+	let main_status = throttled_status(status_bar_item_command)
 	status_bar_item_command.show()
+
+	// ---- git history (VCS) index: built in the background by its own worker, into its own db ----
+	let vcs_db_path = path.join(context.storageUri.fsPath, 'index', 'index6-vcs-history.db')
+	let vcs_enabled = () => vscode.workspace.getConfiguration().get('search++.gitHistory') !== false
+	let vcs_status_bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left)
+	vcs_status_bar.command = 'search++.showGitHistoryStatus'
+	context.subscriptions.push(vcs_status_bar)
+	let vcs_status = throttled_status(vcs_status_bar)
+	let vcs_bar_visible = false
+	let hide_vcs_status_bar = () => {
+		vcs_status.cancel()
+		vcs_bar_visible = false
+		vcs_status_bar.hide()
+	}
+	/** @type {import('./indexer-client').VcsProgress|null} */
+	let vcs_progress = null
+	let vcs_active_since = 0
+	let vcs_rate = recent_rate()
+	let vcs_notice_shown = false
+	let vcs_status_details = () => {
+		let now = Date.now()
+		let p = vcs_progress
+		let lines = ['Search++ \u2014 git history index', '',
+			'Indexes the git history of the workspace\'s repositories, so the search view, Ctrl+T and the file picker also find deleted lines, deleted files, commit messages, stashed changes and code that only exists on other (unmerged) branches.', '']
+		if (! vcs_enabled())
+			lines.push('Disabled via the setting "search++.gitHistory".')
+		else if (! p?.active)
+			lines.push('Idle: up to date. New commits, pulls, checkouts, branches and stashes are picked up automatically.')
+		else {
+			let step_names = ['Commit messages and stashes', 'Unmerged branches (vs. the default branch), then comparing your checkout with it', 'Commit diffs (full file contents history']
+			lines.push(...step_names.map((name, i) => `${i + 1 < p.step ? '\u2713' : i + 1 === p.step ? '\u25b6' : '\u00b7'} Step ${i + 1}/${p.steps}: ${name}`), '')
+			lines.push('Currently: ' + p.phase + (p.repo ? ` (${p.repo})` : ''))
+			let unit = p.step === 3 ? 'commits' : p.step === 2 ? 'branches' : 'repositories'
+			lines.push(`Progress of this step: ${p.done.toLocaleString()} / ${p.total.toLocaleString()} ${unit} (${p.total ? Math.floor(p.done / p.total * 100) : 0}%)`)
+			lines.push(`Commit diffs overall: ${p.commits_done.toLocaleString()} / ${p.commits_total.toLocaleString()}`)
+			lines.push('Elapsed: ' + format_duration(now - vcs_active_since))
+			let rate = vcs_rate.get()
+			let step_remaining = rate > 0 ? (p.total - p.done) / rate : (p.total - p.done) * (p.step === 2 ? vcs_ms_per_branch_estimate : vcs_ms_per_commit_estimate)
+			let later = p.step < 3 ? (p.commits_total - p.commits_done) * vcs_ms_per_commit_estimate : 0
+			lines.push('Remaining (estimated): ' + format_duration(step_remaining + later) + (later ? ` (this step: ${format_duration(step_remaining)})` : ''))
+			lines.push('', 'Runs in the background at low CPU/IO priority, pauses while the workspace index is updating, and resumes where it left off after a restart.')
+		}
+		lines.push('', `History database: ${vcs_db_path} (${format_bytes(file_size(vcs_db_path))})`, 'Disable via the setting "search++.gitHistory". "Rebuild Index" never touches this database.')
+		return lines.join('\n')
+	}
+	on_vcs_progress = (p) => {
+		if (! vcs_progress?.active && p.active)
+			vcs_active_since = Date.now()
+		if (p.step !== vcs_progress?.step)
+			vcs_rate.reset()
+		vcs_rate.add(p.done)
+		vcs_progress = p
+		if (! p.active || ! vcs_enabled()) {
+			hide_vcs_status_bar()
+			return
+		}
+		vcs_status.set(`$(search-fuzzy) Indexing(git) ${p.step}/${p.steps} ${p.total ? Math.floor(p.done / p.total * 100) : 0}%`, vcs_status_details)
+		if (! vcs_bar_visible) {
+			vcs_bar_visible = true
+			vcs_status_bar.show()
+		}
+	}
+	on_vcs_start = ({ remaining, remaining_branches }) => {
+		let estimate_ms = remaining * vcs_ms_per_commit_estimate + remaining_branches * vcs_ms_per_branch_estimate
+		if (vcs_notice_shown || estimate_ms <= long_task_notice_ms)
+			return
+		vcs_notice_shown = true
+		vscode.window.showInformationMessage(`Search++: indexing the git history (${remaining.toLocaleString()} commits, ${remaining_branches.toLocaleString()} unmerged branches) will take about ${format_duration(estimate_ms)}. It runs in the background at low priority. Click on the status bar for more infos.`)
+	}
+
+	/** @type {Map<string, Promise<string|null>>} */
+	let git_dir_cache = new Map()
+	/** Shared git dir of a worktree root, so clones of the same repo's worktrees are indexed once. */
+	let git_common_dir = (/** @type string */ root) => {
+		let p = git_dir_cache.get(root)
+		if (! p) {
+			p = new Promise(resolve => execFile('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }, (err, out) => resolve(err ? null : String(out).trim())))
+			git_dir_cache.set(root, p)
+		}
+		return p
+	}
+	let git_text = (/** @type string */ git_dir, /** @type string[] */ args) => new Promise((resolve, reject) =>
+		execFile('git', ['--git-dir', git_dir, ...args], { maxBuffer: 512 * 1024 * 1024, encoding: 'utf8' }, (err, out) => err ? reject(err) : resolve(out)))
+
+	/** @type {import('./vscode.git').API|null} */
+	let git_api = null
+	/** @type {NodeJS.Timeout|undefined} */
+	let vcs_sync_timer
+	let run_vcs_sync = async () => {
+		if (! vcs_enabled() || ! git_api)
+			return
+		let folders = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath)
+		let in_workspace = (/** @type string */ p) => folders.some(f => p === f || p.startsWith(f + path.sep))
+		/** @type {Map<string, {root:string, cwd:string}>} git dir -> worktree root (uri path) + its fs path */
+		let repos = new Map()
+		for (let repo of git_api.repositories) {
+			if (! in_workspace(repo.rootUri.fsPath))
+				continue
+			let git_dir = await git_common_dir(repo.rootUri.fsPath)
+			let known = git_dir ? repos.get(git_dir) : undefined
+			if (git_dir && (! known || repo.rootUri.path.length < known.root.length))
+				repos.set(git_dir, { root: repo.rootUri.path, cwd: repo.rootUri.fsPath })
+		}
+		if (repos.size && vcs_enabled())
+			indexer_client.vcs_sync([...repos].map(([git_dir, r]) => ({ git_dir, ...r })))
+				.catch((/** @type any */ e) => log_error('git history sync failed', e))
+	}
+	let schedule_vcs_sync = (delay = 3000) => {
+		clearTimeout(vcs_sync_timer)
+		vcs_sync_timer = setTimeout(() => { run_vcs_sync().catch((/** @type any */ e) => log_error('git history sync failed', e)) }, delay)
+	}
+	// Repository.state changes on nearly anything; only HEAD/ref/change-count changes can mean new
+	// commits, rewritten history or a stash push/pop (the worker then diffs refs against its db).
+	let watch_repo = (/** @type {import('./vscode.git').Repository} */ repo) => {
+		let signature = () => {
+			let s = repo.state
+			return [s.HEAD?.commit, s.refs.map(r => r.name + '=' + r.commit).join(','), s.indexChanges.length, s.workingTreeChanges.length].join('|')
+		}
+		let last = signature()
+		context.subscriptions.push(repo.state.onDidChange(() => {
+			let sig = signature()
+			if (sig === last)
+				return
+			last = sig
+			schedule_vcs_sync()
+		}))
+		schedule_vcs_sync()
+	}
+	let init_git = async () => {
+		if (git_api)
+			return schedule_vcs_sync(0)
+		let ext = vscode.extensions.getExtension('vscode.git')
+		if (! ext)
+			return log_info('git extension unavailable, no git history index')
+		let api = (ext.isActive ? ext.exports : await ext.activate()).getAPI(1)
+		git_api = api
+		context.subscriptions.push(api.onDidOpenRepository(watch_repo))
+		for (let r of api.repositories)
+			watch_repo(r)
+	}
+	if (vcs_enabled())
+		init_git().catch((/** @type any */ e) => log_error('git history: init failed', e))
+	on_vcs_setting_changed = () => {
+		if (vcs_enabled())
+			init_git().catch((/** @type any */ e) => log_error('git history: init failed', e))
+		else {
+			indexer_client.vcs_stop().catch((/** @type any */ e) => log_error('git history: stop failed', e))
+			vcs_progress = null
+			hide_vcs_status_bar()
+		}
+	}
+
+	/** Commit details document; the header is exactly 6 lines so the message starts at COMMIT_DOC_MESSAGE_LINE. */
+	let render_commit_document = async (/** @type string */ git_dir, /** @type string */ hash) => {
+		let info = await indexer_client.history_commit_info(git_dir, hash).catch(() => null)
+		if (! info)
+			try {
+				return await git_text(git_dir, ['show', '--stat', '--format=fuller', '--no-color', hash])
+			} catch {
+				return `commit ${hash}\n\n(not available in git anymore and not in the history index)`
+			}
+		let stat = ''
+		try {
+			stat = String(await git_text(git_dir, ['show', '--stat', '--format=', '--no-color', hash])).trim()
+		} catch {
+			stat = '(this commit is no longer available in git; showing what the history index stored)'
+		}
+		return [
+			`${info.kind === KIND_STASH ? 'stash' : 'commit'} ${info.hash}`,
+			`Author:     ${info.author} <${info.email}>`,
+			`Date:       ${new Date(info.date * 1000).toString()}`,
+			`Repository: ${info.root}`,
+			info.ref ? `Stash:      ${info.ref}` : '',
+			'',
+			...info.lines,
+			'',
+			stat,
+		].join('\n')
+	}
+	context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(VCS_SCHEME, {
+		provideTextDocumentContent: async (uri) => {
+			let q = JSON.parse(uri.query)
+			if (q.c)
+				return render_commit_document(q.g, q.c)
+			try {
+				return String(await git_text(q.g, ['show', `${q.r}:${q.p}`]))
+			} catch (e) {
+				return `Search++: this revision is no longer available in git (${q.r}:${q.p}).\n${String(/** @type any */ (e)?.message || e)}` // eslint-disable-line no-extra-parens
+			}
+		},
+	}))
+	context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(doc => {
+		if (doc.uri.scheme !== VCS_SCHEME || doc.languageId !== 'plaintext')
+			return
+		let language = revision_language(doc.uri)
+		if (language && language !== 'plaintext')
+			vscode.languages.setTextDocumentLanguage(doc, language).then(undefined, (/** @type any */ e) => log_debug('git history: setting language failed', e))
+	}))
 
 	// this pattern always shows the results but with a lower specificity than language-based providers,
 	// so they tend to show up lower than others. however with partial matches (while typing), there is a
@@ -758,11 +1189,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			webview?.webview.postMessage({ type: 'focus_search', query: selection.trim() ? selection : undefined })
 		}),
 		vscode.commands.registerCommand('search++.filePicker', () =>
-			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri })),
+			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
 		vscode.commands.registerCommand('search++.goToTextInFile', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri })),
+			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
 		vscode.commands.registerCommand('search++.goToTextInWorkspace', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri })),
+			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFile', () =>
 			show_recently_modified(indexer_client, { include_ignored: false, extension_uri: context.extensionUri })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFileWithIgnored', () =>
@@ -771,6 +1202,10 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			webview?.webview.postMessage({ type: 'nav', direction: 'next' })),
 		vscode.commands.registerCommand('search++.focusPreviousResult', () =>
 			webview?.webview.postMessage({ type: 'nav', direction: 'prev' })),
+		vscode.commands.registerCommand('search++.showIndexStatus', () =>
+			vscode.window.showInformationMessage('Search++: workspace index', { modal: true, detail: index_status_details() })),
+		vscode.commands.registerCommand('search++.showGitHistoryStatus', () =>
+			vscode.window.showInformationMessage('Search++: git history index', { modal: true, detail: vcs_status_details() })),
 		vscode.commands.registerCommand('search++.rebuildIndex', async () => {
 			await indexer_client.clear_index()
 			vscode.window.showInformationMessage('Search++: rebuilding the index…')

@@ -253,6 +253,23 @@
 			height: 16px;
 			flex: none;
 		}
+		.git-icon {
+			margin-right: 4px;
+			font-size: 13px;
+			flex: none;
+			color: var(--vscode-descriptionForeground);
+		}
+		.vcs-label {
+			flex: none;
+			margin-right: 6px;
+			color: var(--vscode-descriptionForeground);
+			white-space: nowrap;
+		}
+		.vcs-header .vcs-label {
+			flex: 1;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
 		.file-name {
 			font-weight: normal;
 			/* font-size: 13px; */
@@ -351,14 +368,27 @@
 			<template v-for="(row, ri) in flat_rows" :key="row_key(row)">
 				<div v-if="row.kind === 'dir'" class="dir-header" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 4) + 'px' }" @click="toggle_dir(row.key)">
 					<i class="codicon icon-arrow" :class="dir_collapsed[row.key] ? 'codicon-chevron-right' : 'codicon-chevron-down'"></i>
+					<i v-if="row.git" class="codicon codicon-history git-icon"></i>
 					<span class="dir-name">{{ row.label }}</span>
 				</div>
 				<div v-else-if="row.kind === 'file'" class="file-header" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 4) + 'px' }" @click="toggle_file(row.fi)">
-					<i class="codicon icon-arrow" :class="collapsed_files[results[row.fi].path] ? 'codicon-chevron-right' : 'codicon-chevron-down'"></i>
-					<img class="file-icon" :src="'img/file-icons/' + (results[row.fi].icon || 'default_file.svg')">
-					<span class="file-name">{{ get_file_name(results[row.fi].path) }}</span>
-					<span v-if="view_mode === 'list'" class="file-path">{{ get_dir_path(results[row.fi].path) }}</span>
+					<i class="codicon icon-arrow" :class="collapsed_files[file_key(results[row.fi])] ? 'codicon-chevron-right' : 'codicon-chevron-down'"></i>
+					<template v-if="results[row.fi].source === 'commit'">
+						<i class="codicon git-icon" :class="results[row.fi].stash ? 'codicon-git-stash' : 'codicon-git-commit'"></i>
+						<span class="file-name">{{ results[row.fi].label }}</span>
+						<span class="file-path">{{ results[row.fi].description }}</span>
+					</template>
+					<template v-else>
+						<img class="file-icon" :src="'img/file-icons/' + (results[row.fi].icon || 'default_file.svg')">
+						<i v-if="results[row.fi].source === 'history'" class="codicon codicon-history git-icon"></i>
+						<span class="file-name">{{ get_file_name(results[row.fi].path) }}</span>
+						<span v-if="view_mode === 'list'" class="file-path">{{ get_dir_path(results[row.fi].path) }}{{ results[row.fi].source === 'history' ? ' \u2022 git history' : '' }}</span>
+					</template>
 					<span class="badge">{{ results[row.fi].matches.length }}</span>
+				</div>
+				<div v-else-if="row.kind === 'vcs'" class="match-line vcs-header" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 20) + 'px' }" @click="open_match(row.fi, row.mi)">
+					<i class="codicon git-icon" :class="vcs_icon(results[row.fi].matches[row.mi])"></i>
+					<span class="vcs-label" :title="row.label">[{{ row.label }}]</span>
 				</div>
 				<div v-else class="match-line" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 20) + 'px' }" @click="open_match(row.fi, row.mi)">
 					<span v-if="! results[row.fi].matches[row.mi].placeholder" class="line-number">{{ results[row.fi].matches[row.mi].line_number }}</span>

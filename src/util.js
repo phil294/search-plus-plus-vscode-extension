@@ -35,6 +35,10 @@ module.exports.is_deprioritized_path = (/** @type string */ p) => {
 	return false
 }
 
+// Minified/generated/lock files: listed in the picker but never full-text indexed. Matches on the full
+// path; [\\/] anchors the lock-file names to a path segment so e.g. a real 'yarn.lock' isn't a substring hit.
+module.exports.content_excluded_name_re = /\.min\.(?:js|css)$|\.map$|\.lock$|[\\/](?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml)$/i
+
 /** Global regex matching a multi-line query literally, tolerating CRLF line endings in the searched text. */
 module.exports.block_regex = (/** @type string */ query, /** @type boolean */ case_sensitive) =>
 	new RegExp(query.replace(/\r\n/g, '\n').split('\n').map(l => l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\r?\\n'), case_sensitive ? 'g' : 'gi')

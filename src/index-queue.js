@@ -1,6 +1,6 @@
 let { log_debug, log_info, log_error, log_warn } = require('./log')
 let { readFile } = require('fs/promises')
-let { sleep } = require('./util')
+let { sleep, content_excluded_name_re } = require('./util')
 let { isBinary } = require('./lib/istextorbinary')
 
 /** @typedef {import('./indexer').Indexer} Indexer */
@@ -16,10 +16,6 @@ const default_max_index_size = 20 * 1024 * 1024
 // content-indexed): minified/bundled/data files blow up the trigram index without being usefully searchable.
 // 300 is well above normal source (~30-60/line) so hand-written code is safe; benchmark: ~22% faster indexing.
 const default_max_avg_line_length = 300
-
-// Minified/generated/lock files: listed in the picker but never full-text indexed. Matches on the full
-// path; [\\/] anchors the lock-file names to a path segment so e.g. a real 'yarn.lock' isn't a substring hit.
-const content_excluded_name_re = /\.min\.(?:js|css)$|\.map$|\.lock$|[\\/](?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml)$/i
 
 /** Average length of non-empty lines, ignoring fully empty lines (trailing \r not counted). 0 if none. */
 function avg_non_empty_line_length(/** @type Buffer */ buf) {

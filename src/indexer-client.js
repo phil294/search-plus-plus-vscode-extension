@@ -4,16 +4,22 @@ const { host_write, log_debug } = require('./log')
 
 // Methods with no side effects: once the parallel read-only reader worker is up these are routed to it,
 // so they run concurrently with a long index write on the writer instead of queuing behind it.
-const READ_METHODS = new Set(['all_meta_docs', 'recent_files', 'search_block', 'picker_default_order', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
+const READ_METHODS = new Set(['all_meta_docs', 'recent_files', 'search_block', 'picker_default_order', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines', 'history_search_lines', 'history_search_lines_regex', 'history_search_commits', 'history_find_deleted_paths', 'history_commit_info'])
 
-/** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>}} RpcWorker */
+/** @typedef {import('./vcs-history').VcsInfo} VcsInfo */
+/** @typedef {{active:boolean, step:number, steps:number, phase:string, repo:string, done:number, total:number, started_at:number, started_done:number, commits_done:number, commits_total:number, db_size:number}} VcsProgress */
+
+/** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>, terminating?:boolean}} RpcWorker */
 
 /** Extension-host side proxy around the indexing worker threads (a read-write 'writer' and a read-only
  * 'reader'). Writes + control go to the writer, reads to the reader when it's up. Also forwards the
  * workers' log and progress messages to the host. */
 class IndexerClient {
-	constructor(/** @type import('vscode').ExtensionContext */ context, /** @type {{storage_path:string, verbose:boolean, on_progress:(n:number|null)=>any, index_params?:{max_index_size?:number, max_avg_line_length?:number}}} */ { storage_path, verbose, on_progress, index_params }) {
+	constructor(/** @type import('vscode').ExtensionContext */ context, /** @type {{storage_path:string, verbose:boolean, on_progress:(n:number|null)=>any, on_index_start?:(files:number)=>any, on_vcs_progress?:(p:VcsProgress)=>any, on_vcs_start?:(p:{remaining:number, remaining_branches:number, total:number})=>any, index_params?:{max_index_size?:number, max_avg_line_length?:number}}} */ { storage_path, verbose, on_progress, on_index_start, on_vcs_progress, on_vcs_start, index_params }) {
 		this.on_progress = on_progress
+		this.on_index_start = on_index_start
+		this.on_vcs_progress = on_vcs_progress
+		this.on_vcs_start = on_vcs_start
 		this._id = 0
 		// In development the sources ship as-is (src/worker.js). In a packaged build, src/ is
 		// stripped and the worker is bundled to the extension root as worker.js (see release.sh).
@@ -21,6 +27,12 @@ class IndexerClient {
 		if (! existsSync(worker_path))
 			worker_path = context.asAbsolutePath('worker.js')
 		this._worker_path = worker_path
+		let vcs_worker_path = context.asAbsolutePath('src/vcs-worker.js')
+		if (! existsSync(vcs_worker_path))
+			vcs_worker_path = context.asAbsolutePath('vcs-worker.js')
+		this._vcs_worker_path = vcs_worker_path
+		/** @type {RpcWorker|null} git history indexer, spawned on demand */
+		this._vcs = null
 		this._worker_data = { storage_path, verbose, index_params }
 		// The writer owns all mutations + its read-write connection. The read-only reader is spawned once
 		// the writer reports ready (db + schema exist); until then (and if it dies) reads fall back to the
@@ -31,9 +43,9 @@ class IndexerClient {
 		this._reader_ready = false
 	}
 
-	/** @param {'writer'|'reader'} role @returns {RpcWorker} */
+	/** @param {'writer'|'reader'|'vcs'} role @returns {RpcWorker} */
 	_spawn(role) {
-		let worker = new Worker(this._worker_path, { workerData: { ...this._worker_data, role } })
+		let worker = new Worker(role === 'vcs' ? this._vcs_worker_path : this._worker_path, { workerData: { ...this._worker_data, role } })
 		/** @type {RpcWorker} */
 		let wrapper = { worker, pending: new Map() }
 		worker.on('message', (/** @type any */ msg) => this._on_message(msg, wrapper, role))
@@ -43,13 +55,15 @@ class IndexerClient {
 				this._reader = null
 				this._reader_ready = false
 			}
-			if (code !== 0)
+			if (role === 'vcs' && this._vcs === wrapper)
+				this._vcs = null
+			if (code !== 0 && ! wrapper.terminating)
 				host_write('error', [`Indexing ${role} worker stopped unexpectedly (exit code ${code})`])
 		})
 		return wrapper
 	}
 
-	_on_message(/** @type any */ msg, /** @type RpcWorker */ wrapper, /** @type {'writer'|'reader'} */ role) {
+	_on_message(/** @type any */ msg, /** @type RpcWorker */ wrapper, /** @type {'writer'|'reader'|'vcs'} */ role) {
 		if (! msg)
 			return
 		if (msg.type === 'rpc-reply') {
@@ -68,6 +82,12 @@ class IndexerClient {
 				this._reader_ready = true
 		} else if (msg.type === 'progress')
 			this.on_progress?.(msg.value)
+		else if (msg.type === 'index_start')
+			this.on_index_start?.(msg.files)
+		else if (msg.type === 'vcs_progress')
+			this.on_vcs_progress?.(msg)
+		else if (msg.type === 'vcs_start')
+			this.on_vcs_start?.(msg)
 		else if (msg.type === 'log')
 			host_write(msg.level, msg.args)
 	}
@@ -157,6 +177,8 @@ class IndexerClient {
 		let calls = [this._call_on(this._writer, 'set_verbose', [v])]
 		if (this._reader)
 			calls.push(this._call_on(this._reader, 'set_verbose', [v]))
+		if (this._vcs)
+			calls.push(this._call_on(this._vcs, 'set_verbose', [v]))
 		return Promise.all(calls)
 	}
 
@@ -174,10 +196,60 @@ class IndexerClient {
 		return this.call('clear_index')
 	}
 
+	/** Starts (or re-runs) the background git history indexing for these repos (one per git dir). */
+	vcs_sync(/** @type {{git_dir:string, root:string, cwd:string}[]} */ repos) {
+		this._vcs ||= this._spawn('vcs')
+		return this._call_on(this._vcs, 'sync', [repos])
+	}
+
+	vcs_set_paused(/** @type boolean */ paused) {
+		return this._vcs ? this._call_on(this._vcs, 'set_paused', [paused]) : Promise.resolve()
+	}
+
+	/** Stops git history indexing for good (setting disabled); progress so far stays in the history db. */
+	async vcs_stop() {
+		let vcs = this._vcs
+		if (! vcs)
+			return
+		this._vcs = null
+		await this._call_on(vcs, 'cancel', []).catch(() => {})
+		vcs.terminating = true
+		await vcs.worker.terminate()
+	}
+
+	/** @returns {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number, vcs:VcsInfo}[]}[], has_more:boolean}>} */
+	history_search_lines(/** @type string */ word, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
+		return this.call('history_search_lines', word, limit, filter)
+	}
+
+	/** @returns {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number, vcs:VcsInfo}[]}[], has_more:boolean}>} */
+	history_search_lines_regex(/** @type string */ pattern, /** @type boolean */ case_sensitive, /** @type string[] */ literals, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[]}} */ filter = {}) {
+		return this.call('history_search_lines_regex', pattern, case_sensitive, literals, limit, filter)
+	}
+
+	/** @returns {Promise<{hash:string, kind:number, author:string, date:number, subject:string, ref:string|null, git_dir:string, root:string, matches:{line_number:number, line_text:string}[]}[]>} */
+	history_search_commits(/** @type string */ query, /** @type number */ limit, /** @type {{case_sensitive?:boolean, regex?:boolean, literals?:string[], roots?:string[]}} */ opts = {}) {
+		return this.call('history_search_commits', query, limit, opts)
+	}
+
+	/** @returns {Promise<{path:string, vcs:VcsInfo}[]>} */
+	history_find_deleted_paths(/** @type string[] */ tokens, /** @type number */ limit, /** @type {string[]|undefined} */ roots = undefined) {
+		return this.call('history_find_deleted_paths', tokens, limit, roots)
+	}
+
+	/** @returns {Promise<any>} */
+	history_commit_info(/** @type string */ git_dir, /** @type string */ hash) {
+		return this.call('history_commit_info', git_dir, hash)
+	}
+
 	dispose() {
 		let ps = [this._writer.worker.terminate()]
 		if (this._reader)
 			ps.push(this._reader.worker.terminate())
+		if (this._vcs) {
+			this._vcs.terminating = true
+			ps.push(this._vcs.worker.terminate())
+		}
 		return Promise.all(ps)
 	}
 }

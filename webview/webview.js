@@ -1,9 +1,10 @@
 // Search view webview (browser ES module, loaded by webview.html; `vue` resolves via its importmap).
 import { createApp, ref, shallowRef, markRaw, computed, onMounted, nextTick, watch } from 'vue'
-/** @typedef {{line_number:number, line_text:string, placeholder?:boolean}} Match */
-/** @typedef {{path:string, uri?:string, icon?:string, matches:Match[]}} ResultFile */
-/** @typedef {{dirs:Record<string, TreeNode>, files:{fi:number}[], key:string, label:string, rank?:number}} TreeNode */
-/** @typedef {{kind:'dir', key:string, label:string, depth:number} | {kind:'file', fi:number, depth:number} | {kind:'match', fi:number, mi:number, depth:number}} Row */
+/** @typedef {{line_number:number, line_text:string, placeholder?:boolean, vcs_label?:string, vcs_kind?:'deleted'|'stash'|'branch', uri?:string}} Match */
+/** @typedef {{path:string, uri?:string, icon?:string, matches:Match[], source?:'history'|'commit', label?:string, description?:string, stash?:boolean}} ResultFile */
+/** @typedef {{dirs:Record<string, TreeNode>, files:{fi:number}[], key:string, label:string, rank?:number, git?:boolean}} TreeNode */
+/** vcs: a git history label (commit/stash/branch) grouping its matches; mi = its first match */
+/** @typedef {{kind:'dir', key:string, label:string, depth:number, git?:boolean} | {kind:'file', fi:number, depth:number} | {kind:'vcs', fi:number, mi:number, depth:number, label:string} | {kind:'match', fi:number, mi:number, depth:number}} Row */
 /** @typedef {{kind:'dir', key:string} | {kind?:undefined, path:string, line:number|null|undefined}} Selection */
 const vscode = acquireVsCodeApi()
 // verbose timing logs -> extension output channel (only written when search++.verboseLogging is on)
@@ -29,6 +30,8 @@ createApp({
 		const results = shallowRef(/** @type {ResultFile[]} */ ([])) // eslint-disable-line no-extra-parens
 		// rows only ever hold indices into the current results, so the lookup can't miss
 		const file_at = (/** @type {number} */ fi) => /** @type {ResultFile} */ (results.value[fi]) // eslint-disable-line no-extra-parens
+		// a file and its git history share a path, so identity includes the source
+		const file_key = (/** @type {ResultFile} */ f) => (f.source || '') + ':' + f.path
 		// Collapse state lives here (keyed by path) instead of on the raw file objects, which can't be
 		// reactive. Persists across result swaps for free.
 		const collapsed_files = ref(/** @type {Record<string, boolean>} */ ({})) // eslint-disable-line no-extra-parens
@@ -65,12 +68,15 @@ createApp({
 		let active_ranges = []
 
 		const result_count_text = computed(() => {
-			const files = results.value.length
-			if (! files)
+			const current = results.value.filter(f => ! f.source)
+			const history_count = results.value.length - current.length
+			if (! results.value.length)
 				return ''
-			const total_matches = results.value.reduce((sum, item) => sum + item.matches.length, 0)
+			const files = current.length
+			const total_matches = current.reduce((sum, item) => sum + item.matches.length, 0)
 			return total_matches + ' match' + (total_matches === 1 ? '' : 'es') +
 				' in ' + files + ' file' + (files === 1 ? '' : 's') +
+				(history_count ? ` (+${history_count} from git history)` : '') +
 				(has_more.value ? ' (truncated, please refine your search)' : '')
 		})
 
@@ -105,17 +111,17 @@ createApp({
 		// Group the flat result files into a directory tree, collapsing single-child dir chains
 		// (logic adapted from GitLG's files_tree). Each leaf dir node carries its files; `key` is
 		// the full path from the root (stable, used for collapse state), `label` the display text.
-		const tree = computed(() => {
+		const build_tree = (/** @type {{file:ResultFile, fi:number}[]} */ entries, /** @type {string} */ key_prefix) => {
 			const root = /** @type {TreeNode} */ ({ dirs: {}, files: [], key: '', label: '' }) // eslint-disable-line no-extra-parens
-			displayed_results.value.forEach((file, fi) => {
+			for (const { file, fi } of entries) {
 				let curr = root
-				let acc = ''
+				let acc = key_prefix
 				for (const seg of path_segments(file.path)) {
 					acc = acc ? acc + '/' + seg : seg
 					curr = curr.dirs[seg] ||= { dirs: {}, files: [], key: acc, label: seg }
 				}
 				curr.files.push({ fi })
-			})
+			}
 			// Compact folders: a dir without files of its own and exactly ONE subdir merges with it
 			// (`a / b / c`); dirs with several subdirs stay as a shared parent so siblings nest under it.
 			const unify = (/** @type {TreeNode} */ node) => {
@@ -134,16 +140,41 @@ createApp({
 				}
 			}
 			unify(root)
-			// The root itself isn't rendered, so a sole top-level dir (e.g. the only workspace folder) would be a
-			// header level without files; start the tree at that dir's contents instead.
-			let top = root
-			while (! top.files.length) {
-				const subs = Object.values(top.dirs)
+			return root
+		}
+		// The root itself isn't rendered, so a sole top-level dir (e.g. the only workspace folder) would be a
+		// header level without files; start the tree at that dir's contents instead (never past the git group).
+		const skip_lone_dirs = (/** @type {TreeNode} */ node) => {
+			while (! node.files.length) {
+				const subs = Object.values(node.dirs)
 				const only = subs.length === 1 ? subs[0] : undefined
-				if (! only)
+				if (! only || only.git)
 					break
-				top = only
+				node = only
 			}
+			return node
+		}
+		const GIT_GROUP_KEY = '\u0000git'
+		const tree = computed(() => {
+			/** @type {{file:ResultFile, fi:number}[]} */
+			const current = []
+			/** @type {{file:ResultFile, fi:number}[]} */
+			const history = []
+			/** @type {{fi:number}[]} */
+			const commits = []
+			displayed_results.value.forEach((file, fi) => {
+				if (file.source === 'commit')
+					commits.push({ fi })
+				else
+					(file.source === 'history' ? history : current).push({ file, fi })
+			})
+			const root = build_tree(current, '')
+			// git history results form their own top-level group: deleted lines in their folder tree, then commits
+			if (history.length || commits.length) {
+				const history_root = skip_lone_dirs(build_tree(history, GIT_GROUP_KEY))
+				root.dirs[GIT_GROUP_KEY] = { dirs: history_root.dirs, files: [...history_root.files, ...commits], key: GIT_GROUP_KEY, label: 'Git history', git: true }
+			}
+			const top = skip_lone_dirs(root)
 			// results arrive relevance-ranked (fi = rank); a dir ranks as its best file
 			/** @returns {number} */
 			const set_rank = (/** @type {TreeNode} */ node) => {
@@ -160,11 +191,29 @@ createApp({
 		const flat_rows = computed(() => {
 			/** @type {Row[]} */
 			const rows = []
+			const push_matches = (/** @type {ResultFile} */ file, /** @type {number} */ fi, /** @type {number} */ depth) => {
+				if (collapsed_files.value[file_key(file)])
+					return
+				/** @type {Map<string, number[]>} */
+				const by_label = new Map()
+				file.matches.forEach((m, mi) => {
+					const group = by_label.get(m.vcs_label || '')
+					if (group)
+						group.push(mi)
+					else
+						by_label.set(m.vcs_label || '', [mi])
+				})
+				for (const [label, mis] of by_label) {
+					if (label)
+						rows.push({ kind: 'vcs', fi, mi: mis[0] ?? 0, depth, label })
+					for (const mi of mis)
+						rows.push({ kind: 'match', fi, mi, depth: label ? depth + 1 : depth })
+				}
+			}
 			if (view_mode.value === 'list') {
 				displayed_results.value.forEach((file, fi) => {
 					rows.push({ kind: 'file', fi, depth: 0 })
-					if (! collapsed_files.value[file.path])
-						file.matches.forEach((_, mi) => rows.push({ kind: 'match', fi, mi, depth: 1 }))
+					push_matches(file, fi, 1)
 				})
 				return rows
 			}
@@ -177,14 +226,12 @@ createApp({
 				entries.sort((a, b) => a.rank - b.rank)
 				for (const { d, f } of entries)
 					if (d) {
-						rows.push({ kind: 'dir', key: d.key, label: d.label, depth })
+						rows.push({ kind: 'dir', key: d.key, label: d.label, depth, git: d.git })
 						if (! dir_collapsed.value[d.key])
 							walk(d, depth + 1)
 					} else if (f) {
 						rows.push({ kind: 'file', fi: f.fi, depth })
-						const file = file_at(f.fi)
-						if (! collapsed_files.value[file.path])
-							file.matches.forEach((_, mi) => rows.push({ kind: 'match', fi: f.fi, mi, depth: depth + 1 }))
+						push_matches(file_at(f.fi), f.fi, depth + 1)
 					}
 			}
 			walk(tree.value, 0)
@@ -235,8 +282,12 @@ createApp({
 			row.kind === 'dir'
 				? 'd:' + row.key
 				: row.kind === 'file'
-					? 'f:' + file_at(row.fi).path
-					: 'm:' + file_at(row.fi).path + ':' + row.mi
+					? 'f:' + file_key(file_at(row.fi))
+					: row.kind === 'vcs'
+						? 'v:' + file_key(file_at(row.fi)) + ':' + row.label
+						: 'm:' + file_key(file_at(row.fi)) + ':' + row.mi
+
+		const vcs_icon = (/** @type {Match|undefined} */ m) => m?.vcs_kind === 'stash' ? 'codicon-git-stash' : m?.vcs_kind === 'branch' ? 'codicon-git-branch' : 'codicon-history'
 
 		const is_file_selected = (/** @type {number} */ fi) => {
 			const row = flat_rows.value[selected.value]
@@ -270,7 +321,7 @@ createApp({
 		}
 
 		const toggle_file = (/** @type {number} */ fi) => {
-			const p = file_at(fi).path
+			const p = file_key(file_at(fi))
 			collapsed_files.value[p] = ! collapsed_files.value[p]
 		}
 
@@ -284,7 +335,7 @@ createApp({
 			const idx = rows.findIndex(r => r.kind === 'match' && r.fi === fi && r.mi === mi)
 			if (idx !== -1)
 				selected.value = idx
-			vscode.postMessage({ type: 'open_file', path: file.path, uri: file.uri, line_number: match.line_number })
+			vscode.postMessage({ type: 'open_file', path: file.path, uri: match.uri || file.uri, line_number: match.line_number })
 		}
 
 		const activate = () => {
@@ -306,7 +357,7 @@ createApp({
 			if (row.kind === 'dir')
 				dir_collapsed.value[row.key] = val
 			else if (row.kind === 'file')
-				collapsed_files.value[file_at(row.fi).path] = val
+				collapsed_files.value[file_key(file_at(row.fi))] = val
 			else if (val) {
 				// left on a match: jump up to its file header
 				const rows = flat_rows.value
@@ -727,7 +778,7 @@ createApp({
 				return null
 			if (row.kind === 'dir')
 				return { kind: 'dir', key: row.key }
-			const path = file_at(row.fi).path
+			const path = file_key(file_at(row.fi))
 			if (row.kind === 'file')
 				return { path, line: null }
 			return { path, line: file_at(row.fi).matches[row.mi]?.line_number }
@@ -739,13 +790,13 @@ createApp({
 			if (sel.kind === 'dir')
 				idx = rows.findIndex(r => r.kind === 'dir' && r.key === sel.key)
 			else if (sel.line == null)
-				idx = rows.findIndex(r => r.kind === 'file' && file_at(r.fi).path === sel.path)
+				idx = rows.findIndex(r => r.kind === 'file' && file_key(file_at(r.fi)) === sel.path)
 			else {
-				idx = rows.findIndex(r => r.kind === 'match' && file_at(r.fi).path === sel.path && file_at(r.fi).matches[r.mi]?.line_number === sel.line)
+				idx = rows.findIndex(r => r.kind === 'match' && file_key(file_at(r.fi)) === sel.path && file_at(r.fi).matches[r.mi]?.line_number === sel.line)
 				if (idx === -1) // line changed (placeholder -> real): fall back to the first match of that file
-					idx = rows.findIndex(r => r.kind === 'match' && file_at(r.fi).path === sel.path)
+					idx = rows.findIndex(r => r.kind === 'match' && file_key(file_at(r.fi)) === sel.path)
 				if (idx === -1)
-					idx = rows.findIndex(r => r.kind !== 'dir' && file_at(r.fi).path === sel.path)
+					idx = rows.findIndex(r => r.kind !== 'dir' && file_key(file_at(r.fi)) === sel.path)
 			}
 			selected.value = idx
 		}
@@ -796,18 +847,18 @@ createApp({
 				// In-place update after the index changed: drop files that no longer match and
 				// refresh the matches of already-shown files (never add new file entries), keeping
 				// collapse state, scroll position and the current selection.
-				const new_by_path = new Map(/** @type {ResultFile[]} */ (message.results || []).map(r => [r.path, r]))
+				const new_by_key = new Map(/** @type {ResultFile[]} */ (message.results || []).map(r => [file_key(r), r]))
 				const sel_row = flat_rows.value[selected.value]
 				const sel_id = ! sel_row || sel_row.kind === 'dir'
 					? null
 					: sel_row.kind === 'file'
-						? { path: file_at(sel_row.fi).path, line: null }
-						: { path: file_at(sel_row.fi).path, line: file_at(sel_row.fi).matches[sel_row.mi]?.line_number }
+						? { path: file_key(file_at(sel_row.fi)), line: null }
+						: { path: file_key(file_at(sel_row.fi)), line: file_at(sel_row.fi).matches[sel_row.mi]?.line_number }
 				const container = results_container.value
 				const prev_scroll = container ? container.scrollTop : 0
 				release_highlights()
 				results.value = results.value.flatMap(f => {
-					const updated = new_by_path.get(f.path)
+					const updated = new_by_key.get(file_key(f))
 					return updated ? [markRaw(updated)] : []
 				})
 				has_more.value = message.has_more
@@ -818,8 +869,8 @@ createApp({
 					? -1
 					: flat_rows.value.findIndex(r =>
 						sel_id.line == null
-							? r.kind === 'file' && file_at(r.fi).path === sel_id.path
-							: r.kind === 'match' && file_at(r.fi).path === sel_id.path && file_at(r.fi).matches[r.mi]?.line_number === sel_id.line)
+							? r.kind === 'file' && file_key(file_at(r.fi)) === sel_id.path
+							: r.kind === 'match' && file_key(file_at(r.fi)) === sel_id.path && file_at(r.fi).matches[r.mi]?.line_number === sel_id.line)
 				reveal('live', () => {
 					if (container)
 						container.scrollTop = prev_scroll
@@ -849,6 +900,6 @@ createApp({
 			if (search_query.value.trim())
 				on_search_input()
 		})
-		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, open_match, toggle_file, is_file_selected, is_match_selected }
+		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, file_key, open_match, toggle_file, is_file_selected, is_match_selected, vcs_icon }
 	},
 }).mount('#app')

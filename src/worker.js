@@ -4,6 +4,7 @@
 
 const { parentPort, workerData } = require('worker_threads')
 const { Indexer } = require('./indexer')
+const { VcsHistory } = require('./vcs-history')
 const { IndexQueue } = require('./index-queue')
 const { set_verbose, log_debug, log_info, log_error } = require('./log')
 
@@ -17,6 +18,10 @@ set_verbose(workerData.verbose)
 const role = workerData.role === 'reader' ? 'reader' : 'writer'
 const index_params = workerData.index_params || {}
 const indexer = new Indexer({ storage_path: workerData.storage_path, readonly: role === 'reader' })
+// The git history index (written by vcs-worker.js) is only queried here, read-only; it may not exist yet.
+/** @type {VcsHistory|null} */
+let vcs_history = null
+let history = () => vcs_history ||= VcsHistory.open_readonly(workerData.storage_path)
 
 // Reads bypass the write chain, but better-sqlite3 is synchronous so a read RPC can only run while the
 // index queue has handed the thread back. active_reads counts received-but-unfinished reads; the queue
@@ -96,6 +101,8 @@ async function sync_files(/** @type {import('./indexer').FileMeta[]} */ metas) {
 	let existing = old_meta_docs.length
 	let bulk = queue.size > 5000 && queue.size > existing * 0.5
 	let to_index = queue.size
+	if (to_index)
+		parentPort?.postMessage({ type: 'index_start', files: to_index })
 	log_info(`sync: ${queue.size} file(s) to (re)index, ${gone.length} gone${bulk ? ', deferred word-index build' : ''}`)
 	if (bulk && ! word_indexes_dropped) {
 		let t = Date.now()
@@ -169,6 +176,11 @@ const methods = {
 	search_block: (/** @type string */ query, /** @type number */ limit, /** @type any */ filter) => indexer.search_block(query, limit, filter),
 	search_lines_regex: (/** @type string */ pattern, /** @type boolean */ case_sensitive, /** @type string[] */ literals, /** @type number */ limit, /** @type any */ filter) => indexer.search_lines_regex(pattern, case_sensitive, literals, limit, filter),
 	find_definition_lines: (/** @type string */ word, /** @type number */ limit) => indexer.find_definition_lines(word, limit),
+	history_search_lines: (/** @type string */ word, /** @type number */ limit, /** @type any */ filter) => history()?.search_lines(word, limit, filter) || { results: [], has_more: false },
+	history_search_lines_regex: (/** @type string */ pattern, /** @type boolean */ case_sensitive, /** @type string[] */ literals, /** @type number */ limit, /** @type any */ filter) => history()?.search_lines_regex(pattern, case_sensitive, literals, limit, filter) || { results: [], has_more: false },
+	history_search_commits: (/** @type string */ query, /** @type number */ limit, /** @type any */ opts) => history()?.search_commits(query, limit, opts) || [],
+	history_find_deleted_paths: (/** @type string[] */ tokens, /** @type number */ limit, /** @type {string[]|undefined} */ roots) => history()?.find_deleted_paths(tokens, limit, roots) || [],
+	history_commit_info: (/** @type string */ git_dir, /** @type string */ hash) => history()?.commit_info(git_dir, hash) || null,
 	cancel_indexing: () => { queue.cancel() },
 	set_verbose: (/** @type boolean */ v) => { set_verbose(v) },
 }

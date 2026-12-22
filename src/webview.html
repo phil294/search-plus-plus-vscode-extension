@@ -173,6 +173,23 @@
 			flex: 1 1 auto;
 			overflow-y: auto;
 			min-height: 0;
+			position: relative; /* offsetParent of the rows, so their offsetTop is in scroll coordinates */
+		}
+		.sticky-rows {
+			position: sticky;
+			top: 0;
+			height: 0;
+			z-index: 1;
+		}
+		.sticky-row {
+			position: absolute;
+			left: 0;
+			right: 0;
+			--sticky-bg: var(--vscode-sideBarStickyScroll-background, var(--vscode-sideBar-background));
+			background: var(--sticky-bg);
+		}
+		.sticky-row.sticky-last {
+			box-shadow: 0 3px 2px -2px var(--vscode-sideBarStickyScroll-shadow, var(--vscode-scrollbar-shadow));
 		}
 		.no-results {
 			padding: 8px;
@@ -326,6 +343,13 @@
 		.line-text {
 			flex: 1;
 		}
+		/* hover/selection colors may be translucent: layer them over the opaque sticky background */
+		.sticky-row:hover {
+			background: linear-gradient(var(--vscode-list-hoverBackground), var(--vscode-list-hoverBackground)), var(--sticky-bg);
+		}
+		.sticky-row.selected {
+			background: linear-gradient(var(--vscode-list-activeSelectionBackground), var(--vscode-list-activeSelectionBackground)), var(--sticky-bg);
+		}
 		.file-name, .file-path, .line-text {
 			overflow: hidden;
 			text-overflow: ellipsis;
@@ -369,7 +393,9 @@
 		</div>
 		<div class="search-progress"><div v-show="loading" class="progress-bit"></div></div>
 		<div v-if="result_count_text" class="result-count">{{ result_count_text }}</div>
-		<div class="results-container" ref="results_container">
+		<div class="results-container" ref="results_container" @scroll="schedule_sticky()">
+			<!-- filled by update_sticky() with clones of the stuck header rows -->
+			<div class="sticky-rows" ref="sticky_el" @click="on_sticky_click"></div>
 			<div v-if="! results.length && search_query.trim() && ! loading" class="no-results">
 				No results found.
 			</div>

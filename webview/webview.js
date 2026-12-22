@@ -291,6 +291,134 @@ createApp({
 						? 'v:' + file_key(file_at(row.fi)) + ':' + row.label
 						: 'm:' + file_key(file_at(row.fi)) + ':' + row.mi
 
+		// Sticky scroll (workbench.tree.enableStickyScroll / stickyScrollMaxItemCount). Rows are flat DOM siblings, so
+		// CSS sticky can't end a header at its subtree; the overlay gets clones of the ancestor headers instead.
+		const sticky_enabled = ref(true)
+		const sticky_max = ref(7)
+		const sticky_el = ref(/** @type {HTMLElement|null} */ (null)) // eslint-disable-line no-extra-parens
+		// per row: its parent header row and the last row of its subtree
+		const row_links = computed(() => {
+			const rows = flat_rows.value
+			const parent = new Int32Array(rows.length).fill(-1)
+			const end = new Int32Array(rows.length)
+			/** @type {number[]} */
+			const stack = []
+			rows.forEach((row, i) => {
+				let top = stack.at(-1)
+				while (top !== undefined && (rows[top]?.depth ?? 0) >= row.depth) {
+					end[top] = i - 1
+					stack.pop()
+					top = stack.at(-1)
+				}
+				parent[i] = top ?? -1
+				end[i] = i
+				if (row.kind !== 'match')
+					stack.push(i)
+			})
+			for (const i of stack)
+				end[i] = rows.length - 1
+			return { parent, end }
+		})
+		let sticky_frame = 0
+		let sticky_state = ''
+		const update_sticky = () => {
+			sticky_frame = 0
+			const container = results_container.value
+			const overlay = sticky_el.value
+			const rows_el = /** @type {HTMLCollectionOf<HTMLElement>|undefined} */ (container?.querySelector('.results-list')?.children) // eslint-disable-line no-extra-parens
+			if (! container || ! overlay)
+				return
+			const rows = flat_rows.value
+			const row_el = (/** @type {number} */ i) => /** @type {HTMLElement} */ (rows_el?.[i]) // eslint-disable-line no-extra-parens
+			/** @type {{ri:number, top:number, slot:number}[]} */
+			const nodes = []
+			let height = 0
+			if (sticky_enabled.value && rows_el && rows_el.length === rows.length && rows.length) {
+				const { parent, end } = row_links.value
+				const scroll = container.scrollTop
+				// like VS Code, the sticky rows never cover more than half of the view
+				const max = Math.min(sticky_max.value, Math.floor(container.clientHeight / 2 / (row_el(0).offsetHeight || 22)))
+				for (let depth = 0; depth < max; depth++) {
+					const line = scroll + height
+					// first row reaching below this sticky slot
+					let lo = 0
+					let hi = rows.length - 1
+					let i = -1
+					while (lo <= hi) {
+						const mid = lo + hi >> 1
+						const el = row_el(mid)
+						if (el.offsetTop + el.offsetHeight > line) {
+							i = mid
+							hi = mid - 1
+						} else
+							lo = mid + 1
+					}
+					let a = i
+					while (a >= 0 && (rows[a]?.depth ?? 0) > depth)
+						a = parent[a] ?? -1
+					if (a < 0 || rows[a]?.depth !== depth || end[a] === a)
+						break
+					const el = row_el(a)
+					if (el.offsetTop >= line)
+						break
+					const last = row_el(end[a] ?? a)
+					// the end of its subtree pushes the header up and out
+					const top = Math.min(height, last.offsetTop + last.offsetHeight - el.offsetHeight - scroll)
+					nodes.push({ ri: a, top, slot: height })
+					if (top < height)
+						break
+					height += el.offsetHeight
+				}
+			}
+			container.style.scrollPaddingTop = height + 'px'
+			const state = nodes.map(n => n.ri + ':' + n.top).join()
+			if (state === sticky_state)
+				return
+			sticky_state = state
+			overlay.replaceChildren(...nodes.map((n, k) => {
+				const clone = /** @type {HTMLElement} */ (row_el(n.ri).cloneNode(true)) // eslint-disable-line no-extra-parens
+				clone.classList.add('sticky-row')
+				clone.classList.toggle('sticky-last', k === nodes.length - 1)
+				clone.style.top = n.top + 'px'
+				clone.dataset.ri = String(n.ri)
+				clone.dataset.slot = String(n.slot)
+				return clone
+			}))
+		}
+		const schedule_sticky = (/** @type {boolean} */ force = false) => {
+			if (force)
+				sticky_state = '\u0000' // matches no real state: re-render the clones even if the same rows stay stuck
+			if (! sticky_frame)
+				sticky_frame = requestAnimationFrame(update_sticky)
+		}
+		watch([flat_rows, selected, sticky_enabled, sticky_max], () => schedule_sticky(true), { flush: 'post' })
+		window.addEventListener('resize', () => schedule_sticky(true))
+		// A click on a sticky clone goes to the same element of the real row, which is then revealed in its sticky slot.
+		const on_sticky_click = (/** @type {MouseEvent} */ event) => {
+			const target = /** @type {HTMLElement|null} */ (event.target) // eslint-disable-line no-extra-parens
+			const clone = target?.closest('.sticky-row')
+			const container = results_container.value
+			if (! target || ! (clone instanceof HTMLElement) || ! container)
+				return
+			const ri = Number(clone.dataset.ri)
+			const slot = Number(clone.dataset.slot)
+			/** @type {number[]} */
+			const path = []
+			for (let n = target; n !== clone && n.parentElement; n = n.parentElement)
+				path.unshift([...n.parentElement.children].indexOf(n))
+			const row = container.querySelector('.results-list')?.children[ri]
+			let el = row
+			for (const idx of path)
+				el = el?.children[idx]
+			if (el instanceof HTMLElement)
+				el.click()
+			nextTick().then(() => {
+				const real = container.querySelector('.results-list')?.children[ri]
+				if (real instanceof HTMLElement)
+					container.scrollTop = real.offsetTop - slot
+			})
+		}
+
 		const vcs_icon = (/** @type {Match|undefined} */ m) => m?.vcs_kind === 'stash' ? 'codicon-git-stash' : m?.vcs_kind === 'branch' ? 'codicon-git-branch' : 'codicon-history'
 		const open_commit = (/** @type {Match|undefined} */ m) => {
 			if (m?.commit)
@@ -887,6 +1015,9 @@ createApp({
 					if (container)
 						container.scrollTop = prev_scroll
 				}, highlight_search_terms)
+			} else if (message.type === 'tree_settings') {
+				sticky_enabled.value = !! message.sticky
+				sticky_max.value = Math.max(0, Number(message.sticky_max) || 0)
 			} else if (message.type === 'nav')
 				nav(message.direction)
 			else if (message.type === 'focus_search') {
@@ -911,7 +1042,8 @@ createApp({
 			search_input.value?.focus()
 			if (search_query.value.trim())
 				on_search_input()
+			vscode.postMessage({ type: 'ready' })
 		})
-		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, file_key, open_match, toggle_file, is_file_selected, is_match_selected, vcs_icon, open_commit, open_gitlens }
+		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, file_key, open_match, toggle_file, is_file_selected, is_match_selected, vcs_icon, open_commit, open_gitlens, sticky_el, schedule_sticky, on_sticky_click }
 	},
 }).mount('#app')

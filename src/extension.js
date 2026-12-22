@@ -896,6 +896,8 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					dispatch_search(last_search, 'results')
 				} else if (message.type === 'has_results')
 					vscode.commands.executeCommand('setContext', 'search++.hasResults', !! message.value)
+				else if (message.type === 'ready')
+					post_tree_settings()
 				else if (message.type === 'log')
 					log_debug('[webview]', ...message.args || [])
 				else if (message.type === 'open_commit')
@@ -919,6 +921,14 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			})
 		},
 	}, { webviewOptions: { retainContextWhenHidden: true } }))
+	let post_tree_settings = () => {
+		let tree = vscode.workspace.getConfiguration('workbench.tree')
+		webview?.webview.postMessage({ type: 'tree_settings', sticky: tree.get('enableStickyScroll') !== false, sticky_max: tree.get('stickyScrollMaxItemCount') ?? 7 })
+	}
+	context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+		if (event.affectsConfiguration('workbench.tree.enableStickyScroll') || event.affectsConfiguration('workbench.tree.stickyScrollMaxItemCount'))
+			post_tree_settings()
+	}))
 
 	let status_bar_item_command = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left)
 	context.subscriptions.push(status_bar_item_command)

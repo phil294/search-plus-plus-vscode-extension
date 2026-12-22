@@ -277,9 +277,9 @@ const commit_button = (/** @type {import('./vcs-history').VcsInfo} */ vcs, /** @
  * - `@` plain-text search within the currently active editor (live preview).
  * - `#` full-text search across the whole workspace (uses the index).
  * @param {IndexerClient} indexer_client
- * @param {{mode?: 'file'|'text_in_file'|'text_in_workspace', recency?: import('./recency').RecencyStore, extension_uri?: import('vscode').Uri, history?: () => boolean, is_excluded?: (path:string) => boolean}} [options]
+ * @param {{mode?: 'file'|'text_in_file'|'text_in_workspace', recency?: import('./recency').RecencyStore, extension_uri?: import('vscode').Uri, history?: () => boolean, is_excluded?: (path:string) => boolean, is_content_excluded?: (path:string) => boolean}} [options]
  */
-async function show_file_picker(indexer_client, { mode, recency, extension_uri, history = () => false, is_excluded = () => false } = {}) {
+async function show_file_picker(indexer_client, { mode, recency, extension_uri, history = () => false, is_excluded = () => false, is_content_excluded = is_excluded } = {}) {
 	let t_open = Date.now()
 	let first_render_logged = false
 	if (extension_uri)
@@ -571,7 +571,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 					_action: { type: 'open', path: r.path, line: match.line_number },
 				},
 			}))),
-			...history_lines.results.filter(r => ! is_excluded(r.path)).flatMap(r => r.matches.filter(match => ! live.has(r.path + '\n' + match.line_text.trim())).map(match => ({
+			...history_lines.results.filter(r => ! is_content_excluded(r.path)).flatMap(r => r.matches.filter(match => ! live.has(r.path + '\n' + match.line_text.trim())).map(match => ({
 				score: (match.score || 0) - 1e7,
 				item: {
 					label: `$(${vcs_codicon(match.vcs)}) [${vcs_label(match.vcs)}] ${match.line_text.trim()}`,

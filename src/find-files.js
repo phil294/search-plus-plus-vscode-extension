@@ -88,12 +88,13 @@ function indexed_ignore_args() {
  * than the old findFiles2 + manual gitignore path. https://github.com/microsoft/vscode/issues/48674
  *
  * Each returned file carries `index_content`: non-gitignored files are content-indexed, while
- * gitignored files are still listed (for the file picker) but recorded name-only.
+ * gitignored files and those matching `name_only` (watcher excludes) are still listed (for the file picker)
+ * but recorded name-only.
  * @returns {Promise<{uri:import('vscode').Uri, index_content:boolean}[]>} */
-module.exports.find_files = async (/** @type {{excludes:string[]}} */ { excludes }) => {
+module.exports.find_files = async (/** @type {{excludes:string[], name_only?:string[]}} */ { excludes, name_only = [] }) => {
 	log_debug('ripgrep scan...')
 	let folders = vscode.workspace.workspaceFolders || []
-	let files = (await Promise.all(folders.map(folder => list_folder_files(folder, excludes)))).flat()
+	let files = (await Promise.all(folders.map(folder => list_folder_files(folder, excludes, name_only)))).flat()
 	log_debug(`found ${files.length} files in workspace (incl. gitignored, name-only)`)
 	return files
 }
@@ -110,13 +111,13 @@ module.exports.find_indexed_paths = async (/** @type {{excludes:string[]}} */ { 
 	return new Set(per.flat())
 }
 
-async function list_folder_files(/** @type import('vscode').WorkspaceFolder */ folder, /** @type string[] */ excludes) {
+async function list_folder_files(/** @type import('vscode').WorkspaceFolder */ folder, /** @type string[] */ excludes, /** @type string[] */ name_only) {
 	// Two passes: the default pass honours .gitignore and is the set we content-index. The
 	// --no-ignore-vcs pass additionally returns gitignored files (still respecting .ignore/.rgignore
 	// and the `excludes` globs, so node_modules etc. stay out); those extras are shown in the file
-	// picker but recorded name-only, never content-indexed.
+	// picker but recorded name-only, never content-indexed. Same for `name_only` matches.
 	let [indexed_rels, all_rels] = await Promise.all([
-		rg_list(folder, excludes, indexed_ignore_args()),
+		rg_list(folder, [...excludes, ...name_only], indexed_ignore_args()),
 		rg_list(folder, excludes, ['--no-ignore-vcs']),
 	])
 	let indexed = new Set(indexed_rels)

@@ -129,7 +129,7 @@ Sample data:
 
 A file is considered indexable if...
 
-- it isn't explicitly excluded with any of `"search.exclude"` / `"files.exclude"`, `"files.watcherExclude"`(¹) or `"search++.watcherExclude"` settings
+- it isn't explicitly excluded with any of `"search.exclude"` / `"files.exclude"` (these files are fully ignored) or `"files.watcherExclude"` / `"search++.watcherExclude"` (these files not indexed but listed in the file picker) settings.
 - it isn't listed in some `.gitignore`, `.rignore` or `.ignore` file, *unless* configured otherwise with any of `"search.useIgnoreFiles"` / `"search.useGlobalIgnoreFiles"` / `"search++.useIgnoreFiles"` / `"search++.useGlobalIgnoreFiles"`, with the latter ones taking precedence if set
 - it doesn't exceed `"search++.maxIndexSizeMb"` MiBs (default `20`)
 - its average line length doesn't exceed `"search++.maxAverageLineLength"` (default `300`)
@@ -217,7 +217,3 @@ See `verboseLogging` above.
 - [SQLite FTS5 Extension](https://sqlite.org/fts5.html)
 - [better-sqlite3](https://github.com/WiseLibs/better-sqlite3)
 - [bevry/istextorbinary](https://github.com/bevry/istextorbinary)
-
-## Notes
-
-(¹): `"files.watcherExclude"` and `"files.exclude"` do *not* extend from one another in *normal* search ([details](https://github.com/microsoft/vscode/issues/76577)). But we follow both as Search++ is both a watcher and a search tool.

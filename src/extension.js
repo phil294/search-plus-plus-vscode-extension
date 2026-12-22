@@ -324,14 +324,18 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		indexer_client.set_verbose(verbose).catch((/** @type any */ e) => log_error('set_verbose failed', e))
 	}
 
-	// order matters: right overwrites left. search.exclude wins over files.watcherExclude so a file
-	// explicitly un-excluded there (e.g. `**/vendor/**: false`) is still indexed even if the watcher
-	// ignores it; search++.watcherExclude stays the final override.
+	// Like VS Code: files.exclude / search.exclude hide files everywhere (also quick open), while
+	// files.watcherExclude only means "don't watch": such files stay in the file picker but are name-only (not
+	// text-searched, not watched). search++.watcherExclude is the final override of both, e.g. `false` there
+	// un-excludes a pattern; a `false` in files.exclude / search.exclude also un-excludes a watcher pattern.
 	const exclude_config_keys = ['files.watcherExclude', 'files.exclude', 'search.exclude', 'search++.watcherExclude']
+	let config_obj = (/** @type string */ key) => /** @type {Record<string, boolean>} */ (vscode.workspace.getConfiguration().get(key) || {}) // eslint-disable-line no-extra-parens
+	let only_false = (/** @type {Record<string, boolean>} */ obj) => Object.fromEntries(Object.entries(obj).filter(e => e[1] === false))
+	let true_keys = (/** @type {Record<string, boolean>} */ obj) => Object.entries(obj).filter(e => e[1]).map(e => e[0])
 
-	/** gitignored patterns are not part of this. Result is cached (rebuilt from config on every call is
-	 * wasteful when the file watcher calls this per event during a branch-switch storm); invalidated
-	 * whenever an exclude-related setting changes. */
+	/** Globs of files not listed at all. gitignored patterns are not part of this. Result is cached (rebuilt from
+	 * config on every call is wasteful when the file watcher calls this per event during a branch-switch storm);
+	 * invalidated whenever an exclude-related setting changes. */
 	/** @type {string[]|null} */
 	let exclude_patterns_cache = null
 	let get_exclude_patterns = () => {
@@ -344,25 +348,34 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			// custom stuff which we'll never care for
 			'**/.git/**': true,
 		}
-		exclude_patterns_cache = [...new Set(Object.entries(
-			[default_excludes]
-				.concat(
-					// settings in the wrong format are silently ignored by Object.assign below
-					exclude_config_keys.map(c => vscode.workspace.getConfiguration().get(c) || {}))
-				.reduce((all, c) => Object.assign(all, c), {}))
-			.filter(c => c[1])
-			.map(c => c[0]))]
+		// settings in the wrong format are silently ignored by Object.assign
+		exclude_patterns_cache = true_keys(Object.assign({}, default_excludes, config_obj('files.exclude'), config_obj('search.exclude'), only_false(config_obj('search++.watcherExclude'))))
 		return exclude_patterns_cache
 	}
-	// Precompiled exclude matcher for the per-event watcher hot path. `micromatch.isMatch(p, globs)` is
+	/** Globs of files listed name-only: in the file picker, but not text-searched (watcher excludes). */
+	/** @type {string[]|null} */
+	let name_only_patterns_cache = null
+	let get_name_only_patterns = () => {
+		name_only_patterns_cache ??= true_keys(Object.assign({}, config_obj('files.watcherExclude'), only_false(config_obj('files.exclude')), only_false(config_obj('search.exclude')), config_obj('search++.watcherExclude')))
+		return name_only_patterns_cache
+	}
+	/** Globs keeping files out of text search: both of the above. */
+	let get_content_exclude_patterns = () => [...get_exclude_patterns(), ...get_name_only_patterns()]
+	// Precompiled exclude matchers for the per-event watcher hot path. `micromatch.isMatch(p, globs)` is
 	// ~50x slower than testing prebuilt RegExps (it re-derives matchers each call), which is what made
-	// the watcher storm block the host for seconds. Rebuilt lazily whenever the pattern cache is cleared.
+	// the watcher storm block the host for seconds. Rebuilt lazily whenever the pattern caches are cleared.
+	let to_regexps = (/** @type string[] */ globs) => globs.map(g => makeRe(g)).filter((/** @type {RegExp|false} */ re) => !! re)
 	/** @type {RegExp[]|null} */
 	let exclude_regexps_cache = null
+	/** @type {RegExp[]|null} */
+	let name_only_regexps_cache = null
 	let is_path_excluded = (/** @type string */ p) => {
-		if (! exclude_regexps_cache)
-			exclude_regexps_cache = get_exclude_patterns().map(g => makeRe(g)).filter((/** @type {RegExp|false} */ re) => !! re)
+		exclude_regexps_cache ??= to_regexps(get_exclude_patterns())
 		return exclude_regexps_cache.some(re => re.test(p))
+	}
+	let is_content_excluded = (/** @type string */ p) => {
+		name_only_regexps_cache ??= to_regexps(get_name_only_patterns())
+		return is_path_excluded(p) || name_only_regexps_cache.some(re => re.test(p))
 	}
 
 	let uri_to_file_meta = async (/** @type vscode.Uri */ uri, /** @type boolean */ index_content = true) => {
@@ -459,10 +472,10 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		indexer_client.vcs_set_paused(true).catch(() => {}) // git history indexing yields to the workspace index
 		main_status.now('$(search-fuzzy) 1/3 Listing', index_status_details)
 		let exclude_patterns = get_exclude_patterns()
-		log_debug('exclude_patterns', exclude_patterns)
+		log_debug('exclude_patterns', exclude_patterns, 'name-only (watcher excludes)', get_name_only_patterns())
 		let new_files
 		try {
-			new_files = await find_files({ excludes: exclude_patterns })
+			new_files = await find_files({ excludes: exclude_patterns, name_only: get_name_only_patterns() })
 		} catch (e) {
 			is_scanning = false
 			main_status.now('')
@@ -555,7 +568,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		let unknown = uris.filter(u => ! indexed_paths.has(u.path) && ! name_only_paths.has(u.path))
 		if (unknown.length)
 			try {
-				let indexed_now = await find_indexed_paths({ excludes: get_exclude_patterns() })
+				let indexed_now = await find_indexed_paths({ excludes: get_content_exclude_patterns() })
 				for (let u of unknown)
 					(indexed_now.has(u.path) ? indexed_paths : name_only_paths).add(u.path)
 			} catch (e) {
@@ -592,8 +605,8 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		log_debug('file changed', uri.fsPath)
 		if (gitignore_filenames.some(i => uri.path.endsWith('/' + i)))
 			return scan_debounced()
-		// files.watcherExclude files should actually never arrive here, but for the other three settings,
-		// an additional filtering here is required:
+		// files.exclude / search.exclude matches are dropped here; watcher excludes (search++.watcherExclude, which
+		// VS Code's watcher doesn't know) go on and get classified name-only in flush_changed
 		let t = Date.now()
 		let excluded = is_path_excluded(uri.path)
 		file_changed_ms += Date.now() - t
@@ -635,7 +648,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			event.affectsConfiguration('search++.useIgnoreFiles') ||
 			event.affectsConfiguration('search++.useGlobalIgnoreFiles')) {
 			exclude_patterns_cache = null // config changed: rebuild the cached exclude globs on next use
+			name_only_patterns_cache = null
 			exclude_regexps_cache = null
+			name_only_regexps_cache = null
 			return scan_debounced()
 		}
 	})
@@ -709,7 +724,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			else {
 				active_rg_abort = new AbortController()
 				found = await ripgrep_search_lines({
-					pattern: params.query, case_sensitive, include, exclude, exclude_globs: get_exclude_patterns(), limit: 1000, signal: active_rg_abort.signal,
+					pattern: params.query, case_sensitive, include, exclude, exclude_globs: get_content_exclude_patterns(), limit: 1000, signal: active_rg_abort.signal,
 					// Stream matches as rg finds them (a scan over an unignored tree can take a while), so the
 					// user sees results immediately like the built-in search instead of waiting for the whole run.
 					on_partial: (results, has_more) => {
@@ -772,7 +787,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		return history.flatMap(r => {
 			if (r.source !== 'history')
 				return [r]
-			if (is_path_excluded(r.path))
+			if (is_content_excluded(r.path))
 				return []
 			let matches = r.matches.filter((/** @type {{line_text:string}} */ m) => ! live.has(r.path + '\n' + m.line_text.trim()))
 			return matches.length ? [{ ...r, matches }] : []
@@ -1219,11 +1234,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			webview?.webview.postMessage({ type: 'focus_search', query: selection.trim() ? selection : undefined })
 		}),
 		vscode.commands.registerCommand('search++.filePicker', () =>
-			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
+			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded, is_content_excluded })),
 		vscode.commands.registerCommand('search++.goToTextInFile', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
+			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded, is_content_excluded })),
 		vscode.commands.registerCommand('search++.goToTextInWorkspace', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
+			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded, is_content_excluded })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFile', () =>
 			show_recently_modified(indexer_client, { include_ignored: false, extension_uri: context.extensionUri })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFileWithIgnored', () =>

@@ -150,6 +150,10 @@ createApp({
 				const only = subs.length === 1 ? subs[0] : undefined
 				if (! only || only.git)
 					break
+				// a compacted chain (`ws / a / b`) only loses its top segment, the rest of the path stays visible
+				const rest = only.label.split(' / ').slice(1).join(' / ')
+				if (rest)
+					return { ...node, dirs: { [rest]: { ...only, label: rest } } }
 				node = only
 			}
 			return node

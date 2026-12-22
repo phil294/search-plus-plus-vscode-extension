@@ -19,6 +19,31 @@ module.exports.debounce = (/** @type {()=>any} */ fun, /** @type number */ time)
 module.exports.sleep = (/** @type number */ ms) =>
 	new Promise(r => setTimeout(r, ms))
 
+/** Latest-wins single-flight: at most one job runs, plus the newest waiting one; a waiting job replaced
+ * by a newer one never runs. Per worker, as better-sqlite3 runs each query synchronously, so a query per
+ * keystroke would otherwise queue up slow (cold) ones the user has already typed past. */
+module.exports.latest_wins = () => {
+	let running = false
+	/** @type {(() => Promise<unknown>) | null} */
+	let waiting = null
+	let run = (/** @type {() => Promise<unknown>} */ job) => {
+		running = true
+		job().catch(() => {}).finally(() => {
+			running = false
+			let next = waiting
+			waiting = null
+			if (next)
+				run(next)
+		})
+	}
+	return (/** @type {() => Promise<unknown>} */ job) => {
+		if (running)
+			waiting = job
+		else
+			run(job)
+	}
+}
+
 const deprioritized_dir_segments = new Set(['node_modules', 'vendor', 'bower_components', 'dist', 'build', 'out', 'third_party', 'target', '.venv', 'venv', '.next', '.nuxt', '.git', 'coverage', '__pycache__', '.cache'])
 
 /** True if any exact path segment of `p` is a known dependency/build/vendor directory.

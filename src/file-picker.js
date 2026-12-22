@@ -2,7 +2,7 @@ let vscode = require('vscode')
 const { log_error, log_debug } = require('./log')
 const { existsSync } = require('fs')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
-const { is_deprioritized_path } = require('./util')
+const { is_deprioritized_path, latest_wins } = require('./util')
 const { vcs_label, vcs_codicon, revision_uri, commit_uri, short_hash, format_date } = require('./vcs-ui')
 const { gitlens_available } = require('./vcs-actions')
 const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
@@ -343,8 +343,23 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	/** @type {any[]} */
 	let text_items = []
 	let show_combined = () => {
-		qp.items = text_items.length ? [...file_items, { label: 'text in workspace', kind: vscode.QuickPickItemKind.Separator }, ...text_items] : file_items
+		set_items(text_items.length ? [...file_items, { label: 'text in workspace', kind: vscode.QuickPickItemKind.Separator }, ...text_items] : file_items)
 	}
+	// Late git history results re-render the list: keep a row the user has already arrowed to.
+	let set_items = (/** @type {any[]} */ items) => {
+		let active = /** @type {any} */ (qp.activeItems[0]) // eslint-disable-line no-extra-parens
+		let moved = active && active !== qp.items[0]
+		qp.items = items
+		if (moved) {
+			let same = items.find(i => i.label === active.label && i.description === active.description)
+			if (same)
+				qp.activeItems = [same]
+		}
+	}
+	// git history queries run on their own worker, one lane each so neither drops the other's latest query
+	let file_history_lane = latest_wins()
+	let text_lane = latest_wins()
+	let text_history_lane = latest_wins()
 
 	let update_files = async (/** @type string */ query) => {
 		let my_token = ++file_token
@@ -379,7 +394,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			if (combined)
 				show_combined()
 			else
-				qp.items = file_items
+				set_items(file_items)
 			if (! first_render_logged) {
 				first_render_logged = true
 				log_debug(`file picker: first results ${Date.now() - t_open}ms after open`)
@@ -415,97 +430,117 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 
 		// SQL prefilters to the subsequence-matchable set (lossless superset of the JS matcher), so the
 		// full per-file scan runs in C on the worker thread and JS only ranks the small candidate set.
-		let candidates
+		// Deleted paths from git history come from another worker and are merged in whenever they arrive.
+		/** @type {{path:string, mtime:number}[]|null} */
+		let candidates = null
+		/** @type {{path:string, vcs:import('./vcs-history').VcsInfo}[]|null} */
+		let history_paths = history() ? null : []
 		let t_rpc = Date.now()
-		let history_p = history()
-			? indexer_client.history_find_deleted_paths(tokens, 2000, roots).catch((/** @type any */ e) => { log_error('file picker: history paths failed', e); return [] })
-			: Promise.resolve([])
+		if (history_paths === null)
+			file_history_lane(async () => {
+				if (my_token !== file_token)
+					return
+				let found = await indexer_client.history_find_deleted_paths(tokens, 2000, roots).catch((/** @type any */ e) => { log_error('file picker: history paths failed', e); return [] })
+				if (my_token !== file_token)
+					return
+				history_paths = found
+				log_debug(`file picker: "${query}" \u2014 ${found.length} from git history in ${Date.now() - t_rpc}ms`)
+				show()
+			})
 		try {
 			candidates = await indexer_client.find_paths_fuzzy(tokens, 10000)
 		} catch (e) {
 			log_error('file picker: find_paths_fuzzy failed', e)
 			return
 		}
-		let history_paths = await history_p
 		if (my_token !== file_token)
 			return
-		let rpc_ms = Date.now() - t_rpc
-		// open editors the index can't list still rank through the same scorer
-		/** @type {{path:string, mtime:number, vcs?:import('./vcs-history').VcsInfo}[]} */
-		let all_candidates = candidates
-		if (extra_docs.length)
-			all_candidates = all_candidates.concat(extra_docs.map(d => ({ path: d.path, mtime: d.mtime })))
-		// deleted files from git history, unless the path exists again
-		if (history_paths.length) {
-			let current = new Set(all_candidates.map(c => c.path))
-			all_candidates = all_candidates.concat(history_paths.filter(h => ! current.has(h.path) && ! is_excluded(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
-		}
+		log_debug(`file picker: "${query}" \u2014 ${candidates.length} candidate(s) in ${Date.now() - t_rpc}ms`)
+		show()
 
-		let t_score = Date.now()
-		let scored = []
-		// Only treat a basename subsequence match as a "filename match" (the +1000 tier) when it's
-		// reasonably tight: at least half of an ideal contiguous, word-anchored match for these tokens.
-		// Otherwise a long basename that merely happens to contain the tokens scattered across it
-		// (e.g. `lang po .po` fuzzy-hitting `service.…testFailedDueActiveBookings.fail.html`) would
-		// outrank genuine `lang/po/*.po` path matches.
-		let min_base_score = 0.5 * tokens.reduce((s, t) => s + (6 * t.length - 1), 0)
-		let query_len = tokens.reduce((s, t) => s + t.length, 0)
-		for (let { path: p, mtime, vcs } of all_candidates) {
-			let rel = relativize(p, roots)
-			let base = basename(p)
-			let base_lower = base.toLowerCase()
-			// folder-qualified path so folder-name tokens (e.g. the workspace-folder name) are matchable
-			let qrel = root_qualify(p, folder_list)
-			let qrel_lower = qrel.toLowerCase()
-			let base_score = score_target(tokens, base, base_lower)
-			// filename matches rank above path-only matches; both fall back to the folder-qualified path
-			let is_base_match = base_score !== null && base_score >= min_base_score
-			let score = is_base_match ? /** @type {number} */ (base_score) + 1000 : score_target(tokens, qrel, qrel_lower) // eslint-disable-line no-extra-parens
-			if (score !== null) {
-				// Match-tightness tier — the PRIMARY ranking key (above vendor deprioritisation), so contiguous
-				// substring matches decisively beat scattered subsequence ones. A strong match in vendor/ therefore
-				// outranks a scattered one elsewhere (e.g. `vendor third client.php` surfaces the vendored Client.php);
-				// vendor only sinks below an equally-tight non-vendor match. 3 = every token is a substring of the
-				// basename, 2 = of the folder-qualified path, 1 = a tight subsequence of the basename, 0 = subsequence
-				// of the path only. `score` still orders within a tier.
-				let tier
-				if (tokens.every(t => base_lower.includes(t)))
-					tier = 3
-				else if (tokens.every(t => qrel_lower.includes(t)))
-					tier = 2
-				else if (is_base_match)
-					tier = 1
-				else
-					tier = 0
-				if (vcs) // git history ranks one tier lower: an exact old name still beats a scattered current match
-					tier = Math.max(0, tier - 1)
-				// Reward matching a larger fraction of the basename so a full/near-full name match (`.env`
-				// for ".env", `note` for "notes") outranks a longer submatch (`.env.production`, `NOTES.txt`)
-				// even when the latter was modified more recently (coverage weight > mtime_bonus_max). A
-				// short trailing file extension (<=4 chars) is excluded from the denominator so `NOTES.txt`
-				// isn't penalised for `.txt`, while a long dotted suffix like `.production` still counts.
-				let dot = base.lastIndexOf('.')
-				let ext_len = base.length - dot - 1
-				let cov_len = dot > 0 && ext_len >= 1 && ext_len <= 4 ? dot : base.length
-				let coverage = is_base_match ? query_len / Math.max(1, cov_len) : 0
-				let rec = recency && ! vcs ? recency.get(p) : 0
-				// Heavily reward tokens that appear as a CONTIGUOUS substring (not a scattered subsequence):
-				// a longer contiguous run is a far stronger match signal, so weight it by token length squared.
-				// A subsequence-only token earns nothing here, keeping single-letter-spread matches a last
-				// resort even within a tier.
-				let contig_bonus = 0
-				for (let token of tokens)
-					if (base_lower.includes(token))
-						contig_bonus += 200 + token.length * token.length * 30
-					else if (qrel_lower.includes(token))
-						contig_bonus += 80 + token.length * token.length * 12
-				scored.push({ p, rel, base, vcs, tier, dep: is_deprioritized_path(p) ? 1 : 0, score: score + contig_bonus + coverage * 1000 + mtime_bonus(mtime) + recency_bonus(rec), recency: rec })
+		function show() {
+			if (my_token !== file_token)
+				return
+			// open editors the index can't list still rank through the same scorer
+			/** @type {{path:string, mtime:number, vcs?:import('./vcs-history').VcsInfo}[]} */
+			let all_candidates = candidates || []
+			if (extra_docs.length)
+				all_candidates = all_candidates.concat(extra_docs.map(d => ({ path: d.path, mtime: d.mtime })))
+			// deleted files from git history, unless the path exists again
+			if (history_paths?.length) {
+				let current = new Set(all_candidates.map(c => c.path))
+				let exists_again = (/** @type string */ p) => candidates ? current.has(p) : existsSync(p)
+				all_candidates = all_candidates.concat(history_paths.filter(h => ! exists_again(h.path) && ! is_excluded(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
 			}
+			score_and_render(all_candidates)
 		}
-		// tighter tiers first, then non-vendor before vendor within a tier, then fine-grained score, then recency/length.
-		scored.sort((a, b) => b.tier - a.tier || a.dep - b.dep || b.score - a.score || b.recency - a.recency || a.rel.length - b.rel.length)
-		render(scored)
-		log_debug(`file picker: "${query}" \u2014 ${candidates.length} candidate(s) + ${history_paths.length} from git history in ${rpc_ms}ms, ${scored.length} matched, showing ${Math.min(scored.length, 500)} \u2014 score+sort ${Date.now() - t_score}ms`)
+		function score_and_render(/** @type {{path:string, mtime:number, vcs?:import('./vcs-history').VcsInfo}[]} */ all_candidates) {
+			let t_score = Date.now()
+			let scored = []
+			// Only treat a basename subsequence match as a "filename match" (the +1000 tier) when it's
+			// reasonably tight: at least half of an ideal contiguous, word-anchored match for these tokens.
+			// Otherwise a long basename that merely happens to contain the tokens scattered across it
+			// (e.g. `lang po .po` fuzzy-hitting `service.…testFailedDueActiveBookings.fail.html`) would
+			// outrank genuine `lang/po/*.po` path matches.
+			let min_base_score = 0.5 * tokens.reduce((s, t) => s + (6 * t.length - 1), 0)
+			let query_len = tokens.reduce((s, t) => s + t.length, 0)
+			for (let { path: p, mtime, vcs } of all_candidates) {
+				let rel = relativize(p, roots)
+				let base = basename(p)
+				let base_lower = base.toLowerCase()
+				// folder-qualified path so folder-name tokens (e.g. the workspace-folder name) are matchable
+				let qrel = root_qualify(p, folder_list)
+				let qrel_lower = qrel.toLowerCase()
+				let base_score = score_target(tokens, base, base_lower)
+				// filename matches rank above path-only matches; both fall back to the folder-qualified path
+				let is_base_match = base_score !== null && base_score >= min_base_score
+				let score = is_base_match ? /** @type {number} */ (base_score) + 1000 : score_target(tokens, qrel, qrel_lower) // eslint-disable-line no-extra-parens
+				if (score !== null) {
+					// Match-tightness tier — the PRIMARY ranking key (above vendor deprioritisation), so contiguous
+					// substring matches decisively beat scattered subsequence ones. A strong match in vendor/ therefore
+					// outranks a scattered one elsewhere (e.g. `vendor third client.php` surfaces the vendored Client.php);
+					// vendor only sinks below an equally-tight non-vendor match. 3 = every token is a substring of the
+					// basename, 2 = of the folder-qualified path, 1 = a tight subsequence of the basename, 0 = subsequence
+					// of the path only. `score` still orders within a tier.
+					let tier
+					if (tokens.every(t => base_lower.includes(t)))
+						tier = 3
+					else if (tokens.every(t => qrel_lower.includes(t)))
+						tier = 2
+					else if (is_base_match)
+						tier = 1
+					else
+						tier = 0
+					if (vcs) // git history ranks one tier lower: an exact old name still beats a scattered current match
+						tier = Math.max(0, tier - 1)
+					// Reward matching a larger fraction of the basename so a full/near-full name match (`.env`
+					// for ".env", `note` for "notes") outranks a longer submatch (`.env.production`, `NOTES.txt`)
+					// even when the latter was modified more recently (coverage weight > mtime_bonus_max). A
+					// short trailing file extension (<=4 chars) is excluded from the denominator so `NOTES.txt`
+					// isn't penalised for `.txt`, while a long dotted suffix like `.production` still counts.
+					let dot = base.lastIndexOf('.')
+					let ext_len = base.length - dot - 1
+					let cov_len = dot > 0 && ext_len >= 1 && ext_len <= 4 ? dot : base.length
+					let coverage = is_base_match ? query_len / Math.max(1, cov_len) : 0
+					let rec = recency && ! vcs ? recency.get(p) : 0
+					// Heavily reward tokens that appear as a CONTIGUOUS substring (not a scattered subsequence):
+					// a longer contiguous run is a far stronger match signal, so weight it by token length squared.
+					// A subsequence-only token earns nothing here, keeping single-letter-spread matches a last
+					// resort even within a tier.
+					let contig_bonus = 0
+					for (let token of tokens)
+						if (base_lower.includes(token))
+							contig_bonus += 200 + token.length * token.length * 30
+						else if (qrel_lower.includes(token))
+							contig_bonus += 80 + token.length * token.length * 12
+					scored.push({ p, rel, base, vcs, tier, dep: is_deprioritized_path(p) ? 1 : 0, score: score + contig_bonus + coverage * 1000 + mtime_bonus(mtime) + recency_bonus(rec), recency: rec })
+				}
+			}
+			// tighter tiers first, then non-vendor before vendor within a tier, then fine-grained score, then recency/length.
+			scored.sort((a, b) => b.tier - a.tier || a.dep - b.dep || b.score - a.score || b.recency - a.recency || a.rel.length - b.rel.length)
+			render(scored)
+			log_debug(`file picker: "${query}" \u2014 ${all_candidates.length} candidate(s), ${scored.length} matched, showing ${Math.min(scored.length, 500)} \u2014 score+sort ${Date.now() - t_score}ms`)
+		}
 	}
 
 	let update_text_in_file = (/** @type string */ query) => {
@@ -542,61 +577,83 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 		qp.items = items
 	}
 
-	/** Workspace text matches (and git history lines / commit messages), best first. */
-	let text_in_workspace_items = async (/** @type string */ query, /** @type number */ limit) => {
-		let t_lines = Date.now()
+	/** Workspace text matches (and git history lines / commit messages), best first. Current and history
+	 * results run on separate workers; `on_items` gets the merged list whenever either half arrives. */
+	let text_in_workspace = (/** @type string */ query, /** @type number */ limit, /** @type {() => boolean} */ is_current, /** @type {(items:any[], done:boolean) => void} */ on_items) => {
+		let t0 = Date.now()
 		// case pseudo-sensitivity: an uppercase letter in the query makes matching case-sensitive
 		let case_sensitive = query.toLowerCase() !== query
-		let with_history = history()
-		/** @type {{results:{path:string, matches:{line_number:number, line_text:string, score?:number, vcs:import('./vcs-history').VcsInfo}[]}[], has_more:boolean}} */
-		let no_lines = { results: [], has_more: false }
-		let [{ results }, history_lines, commits] = await Promise.all([
-			indexer_client.search_lines(query, limit, { roots, case_sensitive }),
-			with_history ? indexer_client.history_search_lines(query, 300, { roots, case_sensitive }).catch(() => no_lines) : no_lines,
-			with_history ? indexer_client.history_search_commits(query, 50, { case_sensitive, roots }).catch(() => []) : [],
-		])
-		let lines_ms = Date.now() - t_lines
-		// history lines still present unchanged in the current file (e.g. removed by a revert, re-added later) aren't history
-		let live = new Set(results.flatMap(r => r.matches.map(m => r.path + '\n' + m.line_text.trim())))
-		// one flat list, best lines first (the stable sort keeps the indexer's file ranking as tiebreak);
-		// git history lines rank one tier (1e7) lower, commit messages at the lowest full-match tier
-		let entries = [
-			...results.flatMap(r => r.matches.map(match => ({
-				score: match.score || 0,
-				item: {
-					label: match.line_text.trim() || '(blank line)',
-					description: relativize(r.path, roots) + ':' + match.line_number,
-					iconPath: file_icon(r.path),
-					alwaysShow: true,
-					_action: { type: 'open', path: r.path, line: match.line_number },
-				},
-			}))),
-			...history_lines.results.filter(r => ! is_content_excluded(r.path)).flatMap(r => r.matches.filter(match => ! live.has(r.path + '\n' + match.line_text.trim())).map(match => ({
-				score: (match.score || 0) - 1e7,
-				item: {
-					label: `$(${vcs_codicon(match.vcs)}) [${vcs_label(match.vcs)}] ${match.line_text.trim()}`,
-					description: relativize(r.path, roots) + ':' + match.line_number + ' \u2022 git history',
-					iconPath: file_icon(r.path),
-					alwaysShow: true,
-					...commit_button(match.vcs, r.path),
-					_action: { type: 'open', path: r.path, line: match.line_number, uri: revision_uri(match.vcs, r.path).toString() },
-				},
-			}))),
-			...commits.flatMap(c => c.matches.map(match => ({
-				score: 1e7,
-				item: {
-					label: `[${short_hash(c.hash)} at ${format_date(c.date)}] ${match.line_text.trim()}`,
-					description: c.author + ' \u2022 ' + (c.kind === KIND_STASH ? c.ref || 'stash' : 'commit message'),
-					iconPath: new vscode.ThemeIcon(c.kind === KIND_STASH ? 'git-stash' : 'git-commit'),
-					alwaysShow: true,
-					_action: { type: 'open', path: '', line: match.line_number, uri: commit_uri(c.git_dir, c.hash, c.subject).toString() },
-				},
-			}))),
-		].sort((a, b) => b.score - a.score)
-		/** @type {any[]} */
-		let items = entries.slice(0, limit).map(e => e.item)
-		log_debug(`text-in-workspace: "${query}" — ${results.length} file(s), ${history_lines.results.length} history file(s), ${commits.length} commit(s) -> ${items.length} item(s) in ${lines_ms}ms`)
-		return items
+		/** @type {{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[]|null} */
+		let results = null
+		/** @type {{lines:{path:string, matches:{line_number:number, line_text:string, score?:number, vcs:import('./vcs-history').VcsInfo}[]}[], commits:Awaited<ReturnType<typeof indexer_client.history_search_commits>>}|null} */
+		let hist = history() ? null : { lines: [], commits: [] }
+		let emit = () => {
+			if (! is_current())
+				return
+			let current = results || []
+			// history lines still present unchanged in the current file (e.g. removed by a revert, re-added later) aren't history
+			let live = new Set(current.flatMap(r => r.matches.map(m => r.path + '\n' + m.line_text.trim())))
+			// one flat list, best lines first (the stable sort keeps the indexer's file ranking as tiebreak);
+			// git history lines rank one tier (1e7) lower, commit messages at the lowest full-match tier
+			let entries = [
+				...current.flatMap(r => r.matches.map(match => ({
+					score: match.score || 0,
+					item: {
+						label: match.line_text.trim() || '(blank line)',
+						description: relativize(r.path, roots) + ':' + match.line_number,
+						iconPath: file_icon(r.path),
+						alwaysShow: true,
+						_action: { type: 'open', path: r.path, line: match.line_number },
+					},
+				}))),
+				...(hist?.lines || []).filter(r => ! is_content_excluded(r.path)).flatMap(r => r.matches.filter(match => ! live.has(r.path + '\n' + match.line_text.trim())).map(match => ({
+					score: (match.score || 0) - 1e7,
+					item: {
+						label: `$(${vcs_codicon(match.vcs)}) [${vcs_label(match.vcs)}] ${match.line_text.trim()}`,
+						description: relativize(r.path, roots) + ':' + match.line_number + ' \u2022 git history',
+						iconPath: file_icon(r.path),
+						alwaysShow: true,
+						...commit_button(match.vcs, r.path),
+						_action: { type: 'open', path: r.path, line: match.line_number, uri: revision_uri(match.vcs, r.path).toString() },
+					},
+				}))),
+				...(hist?.commits || []).flatMap(c => c.matches.map(match => ({
+					score: 1e7,
+					item: {
+						label: `[${short_hash(c.hash)} at ${format_date(c.date)}] ${match.line_text.trim()}`,
+						description: c.author + ' \u2022 ' + (c.kind === KIND_STASH ? c.ref || 'stash' : 'commit message'),
+						iconPath: new vscode.ThemeIcon(c.kind === KIND_STASH ? 'git-stash' : 'git-commit'),
+						alwaysShow: true,
+						_action: { type: 'open', path: '', line: match.line_number, uri: commit_uri(c.git_dir, c.hash, c.subject).toString() },
+					},
+				}))),
+			].sort((a, b) => b.score - a.score)
+			/** @type {any[]} */
+			let items = entries.slice(0, limit).map(e => e.item)
+			log_debug(`text-in-workspace: "${query}" — ${results ? results.length : 'pending'} file(s), ${hist ? `${hist.lines.length} history file(s), ${hist.commits.length} commit(s)` : 'history pending'} -> ${items.length} item(s) after ${Date.now() - t0}ms`)
+			on_items(items, results !== null && hist !== null)
+		}
+		text_lane(async () => {
+			if (! is_current())
+				return
+			let found = await indexer_client.search_lines(query, limit, { roots, case_sensitive }).catch((/** @type any */ e) => {
+				log_error('file picker workspace search failed', e)
+				return { results: [], has_more: false }
+			})
+			results = found.results
+			emit()
+		})
+		if (! hist)
+			text_history_lane(async () => {
+				if (! is_current())
+					return
+				let [lines, commits] = await Promise.all([
+					indexer_client.history_search_lines(query, 300, { roots, case_sensitive }).catch(() => ({ results: [], has_more: false })),
+					indexer_client.history_search_commits(query, 50, { case_sensitive, roots }).catch(() => []),
+				])
+				hist = { lines: lines.results, commits }
+				emit()
+			})
 	}
 
 	let update_text_in_workspace = (/** @type string */ query) => {
@@ -610,18 +667,11 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			return
 		}
 		qp.busy = true
-		search_debounce = setTimeout(async () => {
-			try {
-				let items = await text_in_workspace_items(query, 2000)
-				if (my_token === workspace_token)
-					qp.items = items
-			} catch (e) {
-				log_error('file picker workspace search failed', e)
-			} finally {
-				if (my_token === workspace_token)
-					qp.busy = false
-			}
-		}, 10)
+		search_debounce = setTimeout(() => text_in_workspace(query, 2000, () => my_token === workspace_token, (items, done) => {
+			set_items(items)
+			if (done)
+				qp.busy = false
+		}), 10)
 	}
 
 	// combined mode: text results for the file query (minus a `:line` suffix); the trigram index needs 3+ chars
@@ -637,20 +687,12 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			return
 		}
 		qp.busy = true
-		search_debounce = setTimeout(async () => {
-			try {
-				let items = await text_in_workspace_items(query, 300)
-				if (my_token !== workspace_token)
-					return
-				text_items = items
-				show_combined()
-			} catch (e) {
-				log_error('file picker workspace search failed', e)
-			} finally {
-				if (my_token === workspace_token)
-					qp.busy = false
-			}
-		}, 100)
+		search_debounce = setTimeout(() => text_in_workspace(query, 300, () => my_token === workspace_token, (items, done) => {
+			text_items = items
+			show_combined()
+			if (done)
+				qp.busy = false
+		}), 100)
 	}
 
 	// Single-flight: never run two update_files bodies at once. Keystrokes arriving mid-run collapse

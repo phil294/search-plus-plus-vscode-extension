@@ -1,5 +1,5 @@
 let vscode = require('vscode')
-let { debounce, sleep, extract_required_literals, line_preview, plain_match_index, block_regex } = require('./util')
+let { debounce, sleep, extract_required_literals, line_preview, plain_match_index, block_regex, latest_wins } = require('./util')
 const { makeRe } = require('micromatch')
 const { stat } = require('fs/promises')
 const { log_debug, log_info, log_error, log_warn, set_verbose } = require('./log')
@@ -692,12 +692,14 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		}),
 	)
 	// Runs the current search and posts the outcome. `type` is 'results' for a fresh search (webview
-	// replaces its list) or 'results_live' for an in-place update after the index changed. The line index
-	// resolves matches (file + line number + preview) in a single DB query with no file reads, so the
-	// whole result set is posted at once — no streaming, no placeholder skeleton, no layout shift.
-	let run_search = async (/** @type {SearchParams} */ params, /** @type {'results'|'results_live'} */ type) => {
+	// replaces its list) or 'results_live' for an in-place update after the index changed. Current and git
+	// history results run on separate reader workers and are posted as each arrives (either may be cold).
+	let current_lane = latest_wins()
+	let history_lane = latest_wins()
+	let run_search = (/** @type {SearchParams} */ params, /** @type {'results'|'results_live'} */ type) => {
 		let folders = vscode.workspace.workspaceFolders || []
 		let workspace_folders = folders.map(folder => ({ name: folder.name, path: folder.uri.path }))
+		let roots = folders.map(f => f.uri.path)
 		let include = parse_patterns(params.include)
 		let exclude = parse_patterns(params.exclude)
 		let case_sensitive = !! params.case_sensitive
@@ -707,78 +709,92 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			active_rg_abort.abort()
 			active_rg_abort = null
 		}
-		/** @type {{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}} */
-		let found
-		if (params.regex) {
+		if (params.regex)
 			try {
 				new RegExp(params.query, case_sensitive ? '' : 'i') // eslint-disable-line no-new
 			} catch (e) {
+				// invalid regex: clear results and tell the webview so it can flag the input
+				webview?.webview.postMessage({ type, phase: 'lines', query: params.query, has_more: false, results: [], workspace_folders, regex_error: String((/** @type any */ (e))?.message || e) }) // eslint-disable-line no-extra-parens
+				return
+			}
+		// Multi-line and terms-anywhere-in-file queries have no history counterpart (history isn't stored as whole files).
+		let with_history = vcs_enabled() && ! params.query.includes('\n') && ! (params.file_scope && ! params.regex)
+		/** @type {any[]|null} null = not arrived yet */
+		let current = null
+		/** @type {any[]} */
+		let current_partial = []
+		let has_more = false
+		/** @type {any[]|null} */
+		let history = with_history ? null : []
+		let post = () => {
+			if (gen !== search_gen)
+				return
+			let done = current !== null && history !== null
+			// an in-place live refresh only keeps rows it receives, so it must get current + history in one message
+			if (! done && type === 'results_live')
+				return
+			let cur = current || current_partial
+			webview?.webview.postMessage({ type, phase: done ? 'lines' : 'partial', query: params.query, has_more, results: [...cur, ...filter_history(history || [], cur)], workspace_folders })
+		}
+		current_lane(async () => {
+			if (gen !== search_gen)
+				return
+			/** @type {{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}} */
+			let found
+			try {
+				if (params.regex) {
+					let literals = extract_required_literals(params.query)
+					if (literals.length)
+						found = await indexer_client.search_lines_regex(params.query, case_sensitive, literals, 1000, { include, exclude, roots })
+					else {
+						active_rg_abort = new AbortController()
+						found = await ripgrep_search_lines({
+							pattern: params.query, case_sensitive, include, exclude, exclude_globs: get_content_exclude_patterns(), limit: 1000, signal: active_rg_abort.signal,
+							// Stream matches as rg finds them (a scan over an unignored tree can take a while), so the
+							// user sees results immediately like the built-in search instead of waiting for the whole run.
+							on_partial: (results, partial_has_more) => {
+								current_partial = results.map(r => ({ ...r, icon: icon_file_name(r.path) }))
+								has_more = partial_has_more
+								post()
+							},
+						})
+					}
+				} else if (params.query.includes('\n'))
+					found = await indexer_client.search_block(params.query, 1000, { include, exclude, roots, case_sensitive })
+				else if (params.file_scope)
+					found = await indexer_client.search_lines_in_files(params.query, { include, exclude, roots, case_sensitive })
+				else
+					found = await indexer_client.search_lines(params.query, 1000, { include, exclude, roots, case_sensitive })
+			} catch (e) {
+				log_error('search failed', e)
+				found = { results: [], has_more: false }
+			}
+			if (gen !== search_gen)
+				return
+			// Fold in open editors the index can't see (untitled / unsaved / out-of-workspace), like built-in
+			// search. Fresh in-memory content replaces a stale indexed dupe (dirty files); new docs are appended.
+			let open_docs = scan_open_documents(params.query, { regex: !! params.regex, file_scope: !! params.file_scope && ! params.regex, case_sensitive, roots, limit: 1000 })
+			let merged = found.results
+			if (open_docs.length) {
+				let by_path = new Map(found.results.map(r => [r.path, r]))
+				for (let d of open_docs)
+					by_path.set(d.path, d)
+				merged = [...by_path.values()]
+			}
+			current = merged.map(r => ({ ...r, icon: icon_file_name(r.path) }))
+			has_more = found.has_more
+			post()
+		})
+		if (with_history)
+			history_lane(async () => {
 				if (gen !== search_gen)
 					return
-				// invalid regex: clear results and tell the webview so it can flag the input
-				return webview?.webview.postMessage({ type, phase: 'lines', query: params.query, has_more: false, results: [], workspace_folders, regex_error: String((/** @type any */ (e))?.message || e) }) // eslint-disable-line no-extra-parens
-			}
-			let literals = extract_required_literals(params.query)
-			if (literals.length)
-				found = await indexer_client.search_lines_regex(params.query, case_sensitive, literals, 1000, { include, exclude, roots: folders.map(f => f.uri.path) })
-			else {
-				active_rg_abort = new AbortController()
-				found = await ripgrep_search_lines({
-					pattern: params.query, case_sensitive, include, exclude, exclude_globs: get_content_exclude_patterns(), limit: 1000, signal: active_rg_abort.signal,
-					// Stream matches as rg finds them (a scan over an unignored tree can take a while), so the
-					// user sees results immediately like the built-in search instead of waiting for the whole run.
-					on_partial: (results, has_more) => {
-						if (gen !== search_gen)
-							return
-						webview?.webview.postMessage({ type, phase: 'partial', query: params.query, has_more, workspace_folders, results: results.map(r => ({ ...r, icon: icon_file_name(r.path) })) })
-					},
-				})
-			}
-		} else if (params.query.includes('\n'))
-			found = await indexer_client.search_block(params.query, 1000, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
-		else if (params.file_scope)
-			found = await indexer_client.search_lines_in_files(params.query, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
-		else
-			found = await indexer_client.search_lines(params.query, 1000, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
-		if (gen !== search_gen)
-			return
-		// Fold in open editors the index can't see (untitled / unsaved / out-of-workspace), like built-in
-		// search. Fresh in-memory content replaces a stale indexed dupe (dirty files); new docs are appended.
-		let open_docs = scan_open_documents(params.query, { regex: !! params.regex, file_scope: !! params.file_scope && ! params.regex, case_sensitive, roots: folders.map(f => f.uri.path), limit: 1000 })
-		let merged = found.results
-		if (open_docs.length) {
-			let by_path = new Map(found.results.map(r => [r.path, r]))
-			for (let d of open_docs)
-				by_path.set(d.path, d)
-			merged = [...by_path.values()]
-		}
-		let current = merged.map(r => ({ ...r, icon: icon_file_name(r.path) }))
-		// Git history goes in a second pass so current results never wait for it. Multi-line and
-		// terms-anywhere-in-file queries have no history counterpart (history isn't stored as whole files).
-		let with_history = vcs_enabled() && ! params.query.includes('\n') && ! (params.file_scope && ! params.regex)
-		// an in-place live refresh only keeps rows it receives, so it must get current + history in one message
-		if (! with_history || type !== 'results_live')
-			webview?.webview.postMessage({
-				type,
-				phase: with_history ? 'partial' : 'lines',
-				query: params.query,
-				has_more: found.has_more,
-				results: current,
-				workspace_folders,
+				let found = await search_history(params, { include, exclude, roots, case_sensitive })
+				if (gen !== search_gen)
+					return
+				history = found
+				post()
 			})
-		if (! with_history)
-			return
-		let history = filter_history(await search_history(params, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive }), current)
-		if (gen !== search_gen)
-			return
-		webview?.webview.postMessage({
-			type,
-			phase: 'lines',
-			query: params.query,
-			has_more: found.has_more,
-			results: [...current, ...history],
-			workspace_folders,
-		})
 	}
 	/** History lines the view shouldn't show: paths the exclude settings keep out of the main index too, and lines
 	 * still present unchanged in the current file (removed once, added back later, e.g. a reverted revert). */
@@ -838,33 +854,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			return []
 		}
 	}
-	// Latest-wins single-flight for searches. better-sqlite3 runs each query synchronously on the reader
-	// worker, so firing a search per keystroke queues slow (cold-index) queries the user has already typed
-	// past, each of which must finish before the next starts. Keep at most one search in flight plus one
-	// pending (always the newest); intermediate queries are dropped before they ever reach the worker.
-	let search_in_flight = false
-	/** @type {{params:SearchParams, type:'results'|'results_live'}|null} */
-	let pending_search = null
-	let dispatch_search = (/** @type {SearchParams} */ params, /** @type {'results'|'results_live'} */ type) => {
-		if (search_in_flight) {
-			pending_search = { params, type } // supersede any earlier pending search; only the newest matters
-			return
-		}
-		search_in_flight = true
-		run_search(params, type).catch((/** @type any */ e) => log_error('search failed', e)).finally(() => {
-			search_in_flight = false
-			if (pending_search) {
-				let next = pending_search
-				pending_search = null
-				dispatch_search(next.params, next.type)
-			}
-		})
-	}
 	// After the index changes, refresh the visible results in place (only when the panel is visible and
 	// there is an active query) so stale matches disappear without the user re-searching.
 	let rerun_search_live = () => {
 		if (webview?.visible && last_search?.query?.trim())
-			dispatch_search(last_search, 'results_live')
+			run_search(last_search, 'results_live')
 	}
 	context.subscriptions.push(vscode.window.registerWebviewViewProvider(EXT_ID, {
 		resolveWebviewView(/** @type {vscode.WebviewView} */ webview_view) {
@@ -886,14 +880,13 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					highlight_visible_editors()
 					if (! message.query?.trim()) {
 						search_gen++ // cancel any in-flight phase-2 from a previous query
-						pending_search = null // drop any queued search; we're clearing
 						if (active_rg_abort) {
 							active_rg_abort.abort()
 							active_rg_abort = null
 						}
 						return webview?.webview.postMessage({ type: 'results', phase: 'lines', query: message.query || '', results: [], has_more: false, workspace_folders: [] })
 					}
-					dispatch_search(last_search, 'results')
+					run_search(last_search, 'results')
 				} else if (message.type === 'has_results')
 					vscode.commands.executeCommand('setContext', 'search++.hasResults', !! message.value)
 				else if (message.type === 'ready')

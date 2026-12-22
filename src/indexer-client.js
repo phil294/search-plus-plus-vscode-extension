@@ -4,7 +4,9 @@ const { host_write, log_debug } = require('./log')
 
 // Methods with no side effects: once the parallel read-only reader worker is up these are routed to it,
 // so they run concurrently with a long index write on the writer instead of queuing behind it.
-const READ_METHODS = new Set(['all_meta_docs', 'recent_files', 'search_block', 'picker_default_order', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines', 'history_search_lines', 'history_search_lines_regex', 'history_search_commits', 'history_find_deleted_paths', 'history_commit_info'])
+const READ_METHODS = new Set(['all_meta_docs', 'recent_files', 'search_block', 'picker_default_order', 'search_lines_in_files', 'autocomplete_word', 'find_paths_by_word', 'find_paths_fuzzy', 'search_lines', 'search_lines_regex', 'find_definition_lines'])
+// git history reads get their own reader worker: queries on one worker run strictly one after another
+const HISTORY_METHODS = new Set(['history_search_lines', 'history_search_lines_regex', 'history_search_commits', 'history_find_deleted_paths', 'history_commit_info'])
 
 /** @typedef {import('./vcs-history').VcsInfo} VcsInfo */
 /** @typedef {{active:boolean, step:number, steps:number, phase:string, repo:string, done:number, total:number, started_at:number, started_done:number, commits_done:number, commits_total:number, db_size:number}} VcsProgress */
@@ -41,9 +43,12 @@ class IndexerClient {
 		/** @type {RpcWorker|null} */
 		this._reader = null
 		this._reader_ready = false
+		/** @type {RpcWorker|null} */
+		this._history_reader = null
+		this._history_reader_ready = false
 	}
 
-	/** @param {'writer'|'reader'|'vcs'} role @returns {RpcWorker} */
+	/** @param {'writer'|'reader'|'history_reader'|'vcs'} role @returns {RpcWorker} */
 	_spawn(role) {
 		let worker = new Worker(role === 'vcs' ? this._vcs_worker_path : this._worker_path, { workerData: { ...this._worker_data, role } })
 		/** @type {RpcWorker} */
@@ -55,6 +60,10 @@ class IndexerClient {
 				this._reader = null
 				this._reader_ready = false
 			}
+			if (role === 'history_reader') {
+				this._history_reader = null
+				this._history_reader_ready = false
+			}
 			if (role === 'vcs' && this._vcs === wrapper)
 				this._vcs = null
 			if (code !== 0 && ! wrapper.terminating)
@@ -63,7 +72,7 @@ class IndexerClient {
 		return wrapper
 	}
 
-	_on_message(/** @type any */ msg, /** @type RpcWorker */ wrapper, /** @type {'writer'|'reader'|'vcs'} */ role) {
+	_on_message(/** @type any */ msg, /** @type RpcWorker */ wrapper, /** @type {'writer'|'reader'|'history_reader'|'vcs'} */ role) {
 		if (! msg)
 			return
 		if (msg.type === 'rpc-reply') {
@@ -76,10 +85,13 @@ class IndexerClient {
 			else
 				pending.resolve(msg.result)
 		} else if (msg.type === 'ready') {
-			if (role === 'writer' && ! this._reader)
-				this._reader = this._spawn('reader') // writer's db + schema exist; bring up the parallel reader
-			else if (role === 'reader')
+			if (role === 'writer' && ! this._reader) {
+				this._reader = this._spawn('reader') // writer's db + schema exist; bring up the parallel readers
+				this._history_reader = this._spawn('history_reader')
+			} else if (role === 'reader')
 				this._reader_ready = true
+			else if (role === 'history_reader')
+				this._history_reader_ready = true
 		} else if (msg.type === 'progress')
 			this.on_progress?.(msg.value)
 		else if (msg.type === 'index_start')
@@ -106,7 +118,9 @@ class IndexerClient {
 	}
 
 	call(/** @type string */ method, /** @type any[] */ ...args) {
-		let target = READ_METHODS.has(method) && this._reader && this._reader_ready ? this._reader : this._writer
+		let target = HISTORY_METHODS.has(method) && this._history_reader && this._history_reader_ready
+			? this._history_reader
+			: (READ_METHODS.has(method) || HISTORY_METHODS.has(method)) && this._reader && this._reader_ready ? this._reader : this._writer
 		return this._call_on(target, method, args)
 	}
 
@@ -177,6 +191,8 @@ class IndexerClient {
 		let calls = [this._call_on(this._writer, 'set_verbose', [v])]
 		if (this._reader)
 			calls.push(this._call_on(this._reader, 'set_verbose', [v]))
+		if (this._history_reader)
+			calls.push(this._call_on(this._history_reader, 'set_verbose', [v]))
 		if (this._vcs)
 			calls.push(this._call_on(this._vcs, 'set_verbose', [v]))
 		return Promise.all(calls)
@@ -246,6 +262,8 @@ class IndexerClient {
 		let ps = [this._writer.worker.terminate()]
 		if (this._reader)
 			ps.push(this._reader.worker.terminate())
+		if (this._history_reader)
+			ps.push(this._history_reader.worker.terminate())
 		if (this._vcs) {
 			this._vcs.terminating = true
 			ps.push(this._vcs.worker.terminate())

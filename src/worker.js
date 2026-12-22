@@ -15,9 +15,10 @@ set_verbose(workerData.verbose)
 // Two instances of this worker run: the 'writer' owns all mutations via its read-write connection; a
 // 'reader' opens a second, read-only connection to the SAME db so searches/the picker run in parallel
 // with a long index write (WAL lets a reader see the last committed snapshot while the writer works).
-const role = workerData.role === 'reader' ? 'reader' : 'writer'
+// A 'history_reader' serves the git history queries, so a cold history db never delays a main-index query.
+const role = workerData.role === 'reader' || workerData.role === 'history_reader' ? workerData.role : 'writer'
 const index_params = workerData.index_params || {}
-const indexer = new Indexer({ storage_path: workerData.storage_path, readonly: role === 'reader' })
+const indexer = new Indexer({ storage_path: workerData.storage_path, readonly: role !== 'writer' })
 // The git history index (written by vcs-worker.js) is only queried here, read-only; it may not exist yet.
 /** @type {VcsHistory|null} */
 let vcs_history = null

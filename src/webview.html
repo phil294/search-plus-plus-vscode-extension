@@ -270,6 +270,18 @@
 			overflow: hidden;
 			text-overflow: ellipsis;
 		}
+		.row-action {
+			flex: none;
+			padding: 0 4px;
+			border-radius: 3px;
+			visibility: hidden;
+		}
+		.row-action:hover {
+			background: var(--vscode-toolbar-hoverBackground);
+		}
+		.vcs-header:hover .row-action, .vcs-header.selected .row-action {
+			visibility: visible;
+		}
 		.file-name {
 			font-weight: normal;
 			/* font-size: 13px; */
@@ -389,6 +401,8 @@
 				<div v-else-if="row.kind === 'vcs'" class="match-line vcs-header" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 20) + 'px' }" @click="open_match(row.fi, row.mi)">
 					<i class="codicon git-icon" :class="vcs_icon(results[row.fi].matches[row.mi])"></i>
 					<span class="vcs-label" :title="row.label">[{{ row.label }}]</span>
+					<i v-if="results[row.fi].matches[row.mi].commit" class="codicon codicon-git-commit row-action" title="Open commit details" @click.stop="open_commit(results[row.fi].matches[row.mi])"></i>
+					<i v-if="results[row.fi].matches[row.mi].gitlens" class="codicon codicon-link-external row-action" :title="results[row.fi].matches[row.mi].vcs_kind === 'branch' ? 'Open branch in GitLens' : 'Open commit in GitLens'" @click.stop="open_gitlens(results[row.fi].matches[row.mi])"></i>
 				</div>
 				<div v-else class="match-line" :class="{ selected: selected === ri }" :style="{ paddingLeft: (row.depth * 12 + 20) + 'px' }" @click="open_match(row.fi, row.mi)">
 					<span v-if="! results[row.fi].matches[row.mi].placeholder" class="line-number">{{ results[row.fi].matches[row.mi].line_number }}</span>

@@ -14,6 +14,7 @@ const { execFile } = require('child_process')
 const path = require('path')
 const { VCS_SCHEME, short_hash, format_date, vcs_label, revision_uri, revision_language, commit_uri } = require('./vcs-ui')
 const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
+const { register_vcs_actions, render_changed_files, gitlens_available, report_git_error } = require('./vcs-actions')
 
 /** @typedef {import('./indexer').IndexDoc} IndexDoc */
 /** @typedef {import('./indexer').FileMeta} FileMeta */
@@ -782,7 +783,14 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					path: r.path,
 					source: 'history',
 					icon: icon_file_name(r.path),
-					matches: r.matches.map(m => ({ line_number: m.line_number, line_text: m.line_text, vcs_label: vcs_label(m.vcs), vcs_kind: m.vcs.kind === KIND_STASH ? 'stash' : m.vcs.kind === KIND_BRANCH ? 'branch' : 'deleted', uri: revision_uri(m.vcs, r.path).toString() })),
+					matches: r.matches.map(m => ({
+						line_number: m.line_number, line_text: m.line_text, vcs_label: vcs_label(m.vcs), vcs_kind: m.vcs.kind === KIND_STASH ? 'stash' : m.vcs.kind === KIND_BRANCH ? 'branch' : 'deleted', uri: revision_uri(m.vcs, r.path).toString(), commit: m.vcs.kind === KIND_BRANCH ? undefined : { g: m.vcs.git_dir, h: m.vcs.hash },
+						gitlens: ! gitlens_available()
+							? undefined
+							: m.vcs.kind === KIND_BRANCH
+								? { branch: m.vcs.ref, root: r.path.slice(0, -m.vcs.rel.length - 1) }
+								: { g: m.vcs.git_dir, h: m.vcs.hash, root: r.path.slice(0, -m.vcs.rel.length - 1) },
+					})),
 				})),
 				...commits.map(c => {
 					let uri = commit_uri(c.git_dir, c.hash, c.subject).toString()
@@ -862,6 +870,10 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					vscode.commands.executeCommand('setContext', 'search++.hasResults', !! message.value)
 				else if (message.type === 'log')
 					log_debug('[webview]', ...message.args || [])
+				else if (message.type === 'open_commit')
+					vscode.commands.executeCommand('search++.openCommitDetails', message.commit)
+				else if (message.type === 'open_gitlens')
+					vscode.commands.executeCommand(message.gitlens?.branch ? 'search++.openBranchInGitLens' : 'search++.openCommitInGitLens', message.gitlens)
 				else if (message.type === 'open_file') {
 					let uri = message.uri ? vscode.Uri.parse(message.uri) : vscode.Uri.file(message.path)
 					let editor = await vscode.window.showTextDocument(uri)
@@ -1049,8 +1061,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			}
 		let stat = ''
 		try {
-			stat = String(await git_text(git_dir, ['show', '--stat', '--format=', '--no-color', hash])).trim()
-		} catch {
+			stat = await render_changed_files(git_dir, hash)
+		} catch (e) {
+			report_git_error(e)
 			stat = '(this commit is no longer available in git; showing what the history index stored)'
 		}
 		return [
@@ -1070,9 +1083,12 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			let q = JSON.parse(uri.query)
 			if (q.c)
 				return render_commit_document(q.g, q.c)
+			if (q.e) // the missing side of an added/deleted file in a diff
+				return ''
 			try {
 				return String(await git_text(q.g, ['show', `${q.r}:${q.p}`]))
 			} catch (e) {
+				report_git_error(e)
 				return `Search++: this revision is no longer available in git (${q.r}:${q.p}).\n${String(/** @type any */ (e)?.message || e)}` // eslint-disable-line no-extra-parens
 			}
 		},
@@ -1084,6 +1100,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		if (language && language !== 'plaintext')
 			vscode.languages.setTextDocumentLanguage(doc, language).then(undefined, (/** @type any */ e) => log_debug('git history: setting language failed', e))
 	}))
+	register_vcs_actions(context, { commit_info: (git_dir, hash) => indexer_client.history_commit_info(git_dir, hash) })
 
 	// this pattern always shows the results but with a lower specificity than language-based providers,
 	// so they tend to show up lower than others. however with partial matches (while typing), there is a

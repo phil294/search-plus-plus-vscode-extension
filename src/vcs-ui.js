@@ -31,7 +31,8 @@ const vcs_codicon = (/** @type VcsInfo */ vcs) => vcs.kind === KIND_STASH ? 'git
 function revision_uri(/** @type VcsInfo */ vcs, /** @type string */ abs_path) {
 	let rev = vcs.kind === KIND_STASH || vcs.kind === KIND_BRANCH ? vcs.hash : vcs.hash + '^'
 	let title = `${abs_path} [${vcs_label(vcs).replaceAll('/', '\u2215')}]` // division slash: '/' would split the name
-	return vscode.Uri.from({ scheme: VCS_SCHEME, path: title, query: JSON.stringify({ g: vcs.git_dir, r: rev, p: vcs.rel }) })
+	let root = abs_path.endsWith('/' + vcs.rel) ? vscode.Uri.from({ scheme: 'file', path: abs_path.slice(0, -vcs.rel.length - 1) }).fsPath : undefined
+	return vscode.Uri.from({ scheme: VCS_SCHEME, path: title, query: JSON.stringify({ g: vcs.git_dir, r: rev, p: vcs.rel, w: root }) })
 }
 
 /** @type {{by_ext:Map<string, string>, by_name:Map<string, string>}|null} */

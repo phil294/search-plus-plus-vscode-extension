@@ -4,7 +4,8 @@ const { existsSync } = require('fs')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
 const { is_deprioritized_path } = require('./util')
 const { vcs_label, vcs_codicon, revision_uri, commit_uri, short_hash, format_date } = require('./vcs-ui')
-const { KIND_STASH } = require('./vcs-history')
+const { gitlens_available } = require('./vcs-actions')
+const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
 
 /** @typedef {import('./indexer-client').IndexerClient} IndexerClient */
 
@@ -256,6 +257,20 @@ function score_target(/** @type string[] */ tokens, /** @type string */ target, 
  * pickers. Module-level: the picker is recreated on every invocation. */
 const last_input_by_mode = new Map()
 
+/** Item buttons of a history hit: its commit's details (not for branch-only code, whose "commit" is just the
+ * tip) and, when installed, the commit/branch in GitLens. */
+const commit_button = (/** @type {import('./vcs-history').VcsInfo} */ vcs, /** @type string */ abs_path) => {
+	let root = abs_path.slice(0, -vcs.rel.length - 1)
+	let buttons = []
+	if (vcs.kind !== KIND_BRANCH)
+		buttons.push({ iconPath: new vscode.ThemeIcon('git-commit'), tooltip: 'Open commit details', _command: 'search++.openCommitDetails', _arg: { g: vcs.git_dir, h: vcs.hash } })
+	if (gitlens_available())
+		buttons.push(vcs.kind === KIND_BRANCH
+			? { iconPath: new vscode.ThemeIcon('link-external'), tooltip: 'Open branch in GitLens', _command: 'search++.openBranchInGitLens', _arg: { branch: vcs.ref, root } }
+			: { iconPath: new vscode.ThemeIcon('link-external'), tooltip: 'Open commit in GitLens', _command: 'search++.openCommitInGitLens', _arg: { g: vcs.git_dir, h: vcs.hash, root } })
+	return buttons.length ? { buttons } : {}
+}
+
 /**
  * A capable "Go to File" style quick picker with three modes, switched by the first typed character:
  * - (default) fuzzy file-name search over every indexed file (incl. binary ones). `:line` suffix supported.
@@ -351,6 +366,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 					description: [describe_dir(p, folder_list), 'git history'].filter(Boolean).join(' \u2022 '),
 					iconPath: file_icon(p),
 					alwaysShow: true,
+					...commit_button(vcs, p),
 					_action: { type: 'open', path: p, line: line_no, uri: revision_uri(vcs, p).toString() },
 				}
 				: {
@@ -560,6 +576,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 					description: relativize(r.path, roots) + ':' + match.line_number + ' \u2022 git history',
 					iconPath: file_icon(r.path),
 					alwaysShow: true,
+					...commit_button(match.vcs, r.path),
 					_action: { type: 'open', path: r.path, line: match.line_number, uri: revision_uri(match.vcs, r.path).toString() },
 				},
 			}))),
@@ -687,6 +704,15 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 		let pos = new vscode.Position(item._action.line, Math.max(0, item._action.col))
 		preview_editor.selection = new vscode.Selection(pos, pos)
 		preview_editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter)
+	})
+
+	qp.onDidTriggerItemButton(e => {
+		let button = /** @type {any} */ (e.button) // eslint-disable-line no-extra-parens
+		if (! button._command)
+			return
+		accepted = true
+		qp.hide()
+		vscode.commands.executeCommand(button._command, button._arg)
 	})
 
 	qp.onDidAccept(async () => {

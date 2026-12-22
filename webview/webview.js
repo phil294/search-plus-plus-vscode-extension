@@ -1,6 +1,6 @@
 // Search view webview (browser ES module, loaded by webview.html; `vue` resolves via its importmap).
 import { createApp, ref, shallowRef, markRaw, computed, onMounted, nextTick, watch } from 'vue'
-/** @typedef {{line_number:number, line_text:string, placeholder?:boolean, vcs_label?:string, vcs_kind?:'deleted'|'stash'|'branch', uri?:string}} Match */
+/** @typedef {{line_number:number, line_text:string, placeholder?:boolean, vcs_label?:string, vcs_kind?:'deleted'|'stash'|'branch', uri?:string, commit?:{g:string, h:string}, gitlens?:object}} Match */
 /** @typedef {{path:string, uri?:string, icon?:string, matches:Match[], source?:'history'|'commit', label?:string, description?:string, stash?:boolean}} ResultFile */
 /** @typedef {{dirs:Record<string, TreeNode>, files:{fi:number}[], key:string, label:string, rank?:number, git?:boolean}} TreeNode */
 /** vcs: a git history label (commit/stash/branch) grouping its matches; mi = its first match */
@@ -288,6 +288,14 @@ createApp({
 						: 'm:' + file_key(file_at(row.fi)) + ':' + row.mi
 
 		const vcs_icon = (/** @type {Match|undefined} */ m) => m?.vcs_kind === 'stash' ? 'codicon-git-stash' : m?.vcs_kind === 'branch' ? 'codicon-git-branch' : 'codicon-history'
+		const open_commit = (/** @type {Match|undefined} */ m) => {
+			if (m?.commit)
+				vscode.postMessage({ type: 'open_commit', commit: m.commit })
+		}
+		const open_gitlens = (/** @type {Match|undefined} */ m) => {
+			if (m?.gitlens)
+				vscode.postMessage({ type: 'open_gitlens', gitlens: m.gitlens })
+		}
 
 		const is_file_selected = (/** @type {number} */ fi) => {
 			const row = flat_rows.value[selected.value]
@@ -900,6 +908,6 @@ createApp({
 			if (search_query.value.trim())
 				on_search_input()
 		})
-		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, file_key, open_match, toggle_file, is_file_selected, is_match_selected, vcs_icon }
+		return { search_query, include_query, exclude_query, case_sensitive, toggle_case, use_regex, toggle_regex, file_scope, toggle_file_scope, show_filters, view_mode, toggle_view_mode, results, has_more, loading, result_count_text, search_input, include_input, exclude_input, results_container, selected, flat_rows, dir_collapsed, collapsed_files, results_key, toggle_dir, row_key, on_search_input, on_search_blur, on_include_input, on_exclude_input, on_include_blur, on_exclude_blur, get_file_name, get_dir_path, file_key, open_match, toggle_file, is_file_selected, is_match_selected, vcs_icon, open_commit, open_gitlens }
 	},
 }).mount('#app')

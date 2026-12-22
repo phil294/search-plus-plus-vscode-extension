@@ -277,9 +277,9 @@ const commit_button = (/** @type {import('./vcs-history').VcsInfo} */ vcs, /** @
  * - `@` plain-text search within the currently active editor (live preview).
  * - `#` full-text search across the whole workspace (uses the index).
  * @param {IndexerClient} indexer_client
- * @param {{mode?: 'file'|'text_in_file'|'text_in_workspace', recency?: import('./recency').RecencyStore, extension_uri?: import('vscode').Uri, history?: () => boolean}} [options]
+ * @param {{mode?: 'file'|'text_in_file'|'text_in_workspace', recency?: import('./recency').RecencyStore, extension_uri?: import('vscode').Uri, history?: () => boolean, is_excluded?: (path:string) => boolean}} [options]
  */
-async function show_file_picker(indexer_client, { mode, recency, extension_uri, history = () => false } = {}) {
+async function show_file_picker(indexer_client, { mode, recency, extension_uri, history = () => false, is_excluded = () => false } = {}) {
 	let t_open = Date.now()
 	let first_render_logged = false
 	if (extension_uri)
@@ -438,7 +438,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 		// deleted files from git history, unless the path exists again
 		if (history_paths.length) {
 			let current = new Set(all_candidates.map(c => c.path))
-			all_candidates = all_candidates.concat(history_paths.filter(h => ! current.has(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
+			all_candidates = all_candidates.concat(history_paths.filter(h => ! current.has(h.path) && ! is_excluded(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
 		}
 
 		let t_score = Date.now()
@@ -556,6 +556,8 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			with_history ? indexer_client.history_search_commits(query, 50, { case_sensitive, roots }).catch(() => []) : [],
 		])
 		let lines_ms = Date.now() - t_lines
+		// history lines still present unchanged in the current file (e.g. removed by a revert, re-added later) aren't history
+		let live = new Set(results.flatMap(r => r.matches.map(m => r.path + '\n' + m.line_text.trim())))
 		// one flat list, best lines first (the stable sort keeps the indexer's file ranking as tiebreak);
 		// git history lines rank one tier (1e7) lower, commit messages at the lowest full-match tier
 		let entries = [
@@ -569,7 +571,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 					_action: { type: 'open', path: r.path, line: match.line_number },
 				},
 			}))),
-			...history_lines.results.flatMap(r => r.matches.map(match => ({
+			...history_lines.results.filter(r => ! is_excluded(r.path)).flatMap(r => r.matches.filter(match => ! live.has(r.path + '\n' + match.line_text.trim())).map(match => ({
 				score: (match.score || 0) - 1e7,
 				item: {
 					label: `$(${vcs_codicon(match.vcs)}) [${vcs_label(match.vcs)}] ${match.line_text.trim()}`,

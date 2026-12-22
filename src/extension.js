@@ -753,7 +753,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			})
 		if (! with_history)
 			return
-		let history = await search_history(params, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive })
+		let history = filter_history(await search_history(params, { include, exclude, roots: folders.map(f => f.uri.path), case_sensitive }), current)
 		if (gen !== search_gen)
 			return
 		webview?.webview.postMessage({
@@ -763,6 +763,19 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			has_more: found.has_more,
 			results: [...current, ...history],
 			workspace_folders,
+		})
+	}
+	/** History lines the view shouldn't show: paths the exclude settings keep out of the main index too, and lines
+	 * still present unchanged in the current file (removed once, added back later, e.g. a reverted revert). */
+	let filter_history = (/** @type {any[]} */ history, /** @type {{path:string, matches:{line_text:string}[]}[]} */ current) => {
+		let live = new Set(current.flatMap(r => r.matches.map(m => r.path + '\n' + m.line_text.trim())))
+		return history.flatMap(r => {
+			if (r.source !== 'history')
+				return [r]
+			if (is_path_excluded(r.path))
+				return []
+			let matches = r.matches.filter((/** @type {{line_text:string}} */ m) => ! live.has(r.path + '\n' + m.line_text.trim()))
+			return matches.length ? [{ ...r, matches }] : []
 		})
 	}
 	/** History results shaped for the webview: files of deleted lines (each line opens its own revision)
@@ -1206,11 +1219,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			webview?.webview.postMessage({ type: 'focus_search', query: selection.trim() ? selection : undefined })
 		}),
 		vscode.commands.registerCommand('search++.filePicker', () =>
-			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
+			show_file_picker(indexer_client, { mode: 'file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
 		vscode.commands.registerCommand('search++.goToTextInFile', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
+			show_file_picker(indexer_client, { mode: 'text_in_file', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
 		vscode.commands.registerCommand('search++.goToTextInWorkspace', () =>
-			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri, history: vcs_enabled })),
+			show_file_picker(indexer_client, { mode: 'text_in_workspace', recency, extension_uri: context.extensionUri, history: vcs_enabled, is_excluded: is_path_excluded })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFile', () =>
 			show_recently_modified(indexer_client, { include_ignored: false, extension_uri: context.extensionUri })),
 		vscode.commands.registerCommand('search++.openRecentlyModifiedFileWithIgnored', () =>

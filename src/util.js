@@ -1,3 +1,5 @@
+const { log_error } = require('./log')
+
 module.exports.hashCode = (/** @type string */ string) => {
 	let hash = 0
 	for (let i = 0; i < string.length; i++) {
@@ -19,6 +21,10 @@ module.exports.debounce = (/** @type {()=>any} */ fun, /** @type number */ time)
 module.exports.sleep = (/** @type number */ ms) =>
 	new Promise(r => setTimeout(r, ms))
 
+/** Native fs path of an index path, which is a VS Code uri.path (`/c:/x/y` on Windows). */
+module.exports.fs_path = (/** @type string */ p) =>
+	process.platform === 'win32' ? p.replace(/^\/([a-zA-Z]:)/, '$1').replace(/\//g, '\\') : p
+
 /** Latest-wins single-flight: at most one job runs, plus the newest waiting one; a waiting job replaced
  * by a newer one never runs. Per worker, as better-sqlite3 runs each query synchronously, so a query per
  * keystroke would otherwise queue up slow (cold) ones the user has already typed past. */
@@ -28,7 +34,7 @@ module.exports.latest_wins = () => {
 	let waiting = null
 	let run = (/** @type {() => Promise<unknown>} */ job) => {
 		running = true
-		job().catch(() => {}).finally(() => {
+		job().catch(e => log_error('latest_wins job failed', e)).finally(() => {
 			running = false
 			let next = waiting
 			waiting = null

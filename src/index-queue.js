@@ -1,6 +1,6 @@
 let { log_debug, log_info, log_error, log_warn } = require('./log')
 let { readFile } = require('fs/promises')
-let { sleep, content_excluded_name_re } = require('./util')
+let { sleep, content_excluded_name_re, fs_path } = require('./util')
 let { isBinary } = require('./lib/istextorbinary')
 
 /** @typedef {import('./indexer').Indexer} Indexer */
@@ -182,7 +182,7 @@ class IndexQueue extends Map {
 				}
 				let file_buf
 				try {
-					file_buf = await readFile(file_meta.path)
+					file_buf = await readFile(fs_path(file_meta.path))
 				} catch (e) {
 					if (e.code === 'EISDIR') // TODO: why do some dirs appear here? via file changer it seems
 						log_warn(file_meta.path, e)

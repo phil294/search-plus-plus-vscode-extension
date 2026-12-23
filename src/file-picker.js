@@ -1,8 +1,8 @@
 let vscode = require('vscode')
 const { log_error, log_debug } = require('./log')
-const { existsSync } = require('fs')
+const { existsSync, promises: fsp } = require('fs')
 const { load_icon_mapping, icon_file_name } = require('./file-icons')
-const { is_deprioritized_path, latest_wins } = require('./util')
+const { is_deprioritized_path, latest_wins, fs_path } = require('./util')
 const { vcs_label, vcs_codicon, revision_uri, commit_uri, short_hash, format_date } = require('./vcs-ui')
 const { gitlens_available } = require('./vcs-actions')
 const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
@@ -292,7 +292,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	// We rank items ourselves (all use alwaysShow); stop VS Code re-sorting them by label-vs-input
 	// score, which otherwise tie-breaks alphabetically and buries our recency/mtime order.
 	// `sortByLabel` exists at runtime but is missing from our pinned @types/vscode.
-	;(/** @type {any} */ (qp)).sortByLabel = false // eslint-disable-line no-extra-parens
+	Object.assign(qp, { sortByLabel: false })
 	let combined = (mode || 'file') === 'file' && !! vscode.workspace.getConfiguration().get('search++.combinedFilePicker')
 	qp.placeholder = mode === 'text_in_file'
 		? 'Search text in the current file'
@@ -334,9 +334,6 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	let search_debounce = null
 	let workspace_token = 0
 	let file_token = 0
-	let files_running = false
-	/** @type {string|null} */
-	let files_pending = null
 	// combined mode: file results, then workspace text results below a separator
 	/** @type {any[]} */
 	let file_items = []
@@ -347,7 +344,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	}
 	// Late git history results re-render the list: keep a row the user has already arrowed to.
 	let set_items = (/** @type {any[]} */ items) => {
-		let active = /** @type {any} */ (qp.activeItems[0]) // eslint-disable-line no-extra-parens
+		let active = /** @type {any} */ (qp.activeItems[0])
 		let moved = active && active !== qp.items[0]
 		qp.items = items
 		if (moved) {
@@ -418,7 +415,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			}
 			// the recency store is global across workspaces
 			for (let p of recency ? recency.recent(recency_ranking_window_ms) : [])
-				if (rows.length < 500 && in_workspace(p) && existsSync(p))
+				if (rows.length < 500 && in_workspace(p) && existsSync(fs_path(p)))
 					add(p)
 			for (let p of default_order_cache || [])
 				if (rows.length < 500)
@@ -441,6 +438,9 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 				if (my_token !== file_token)
 					return
 				let found = await indexer_client.history_find_deleted_paths(tokens, 2000, roots).catch((/** @type any */ e) => { log_error('file picker: history paths failed', e); return [] })
+				// without the indexed candidates yet, "exists again" can only be checked on disk
+				if (! candidates)
+					found = (await Promise.all(found.map(h => fsp.access(fs_path(h.path)).then(() => null, () => h)))).filter(h => h !== null)
 				if (my_token !== file_token)
 					return
 				history_paths = found
@@ -469,8 +469,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 			// deleted files from git history, unless the path exists again
 			if (history_paths?.length) {
 				let current = new Set(all_candidates.map(c => c.path))
-				let exists_again = (/** @type string */ p) => candidates ? current.has(p) : existsSync(p)
-				all_candidates = all_candidates.concat(history_paths.filter(h => ! exists_again(h.path) && ! is_excluded(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
+				all_candidates = all_candidates.concat(history_paths.filter(h => ! current.has(h.path) && ! is_excluded(h.path)).map(h => ({ path: h.path, mtime: h.vcs.date, vcs: h.vcs })))
 			}
 			score_and_render(all_candidates)
 		}
@@ -494,7 +493,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 				let base_score = score_target(tokens, base, base_lower)
 				// filename matches rank above path-only matches; both fall back to the folder-qualified path
 				let is_base_match = base_score !== null && base_score >= min_base_score
-				let score = is_base_match ? /** @type {number} */ (base_score) + 1000 : score_target(tokens, qrel, qrel_lower) // eslint-disable-line no-extra-parens
+				let score = is_base_match ? /** @type {number} */ (base_score) + 1000 : score_target(tokens, qrel, qrel_lower)
 				if (score !== null) {
 					// Match-tightness tier — the PRIMARY ranking key (above vendor deprioritisation), so contiguous
 					// substring matches decisively beat scattered subsequence ones. A strong match in vendor/ therefore
@@ -695,29 +694,9 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 		}), 100)
 	}
 
-	// Single-flight: never run two update_files bodies at once. Keystrokes arriving mid-run collapse
-	// into files_pending (latest wins), so the in-flight search yields to the newest query when it ends.
-	let run_files = async (/** @type string */ value) => {
-		files_running = true
-		try {
-			await update_files(value)
-		} finally {
-			files_running = false
-			if (files_pending !== null) {
-				let next = files_pending
-				files_pending = null
-				run_files(next)
-			}
-		}
-	}
-
-	// No debounce: run_files is single-flight, so keystrokes during a run collapse into one pending query.
-	let schedule_files = (/** @type string */ value) => {
-		if (files_running)
-			files_pending = value
-		else
-			run_files(value)
-	}
+	// No debounce: keystrokes during a run collapse into one pending query.
+	let files_lane = latest_wins()
+	let schedule_files = (/** @type string */ value) => files_lane(() => update_files(value))
 
 	let update = () => {
 		let value = qp.value
@@ -742,7 +721,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	qp.onDidChangeValue(update)
 
 	qp.onDidChangeActive((items) => {
-		let item = /** @type any */ (items[0]) // eslint-disable-line no-extra-parens
+		let item = /** @type any */ (items[0])
 		if (! item || ! item._action || item._action.type !== 'reveal_editor' || ! preview_editor)
 			return
 		let pos = new vscode.Position(item._action.line, Math.max(0, item._action.col))
@@ -751,7 +730,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	})
 
 	qp.onDidTriggerItemButton(e => {
-		let button = /** @type {any} */ (e.button) // eslint-disable-line no-extra-parens
+		let button = /** @type {any} */ (e.button)
 		if (! button._command)
 			return
 		accepted = true
@@ -760,7 +739,7 @@ async function show_file_picker(indexer_client, { mode, recency, extension_uri, 
 	})
 
 	qp.onDidAccept(async () => {
-		let item = /** @type any */ (qp.selectedItems[0]) // eslint-disable-line no-extra-parens
+		let item = /** @type any */ (qp.selectedItems[0])
 		if (! item || ! item._action)
 			return qp.hide()
 		accepted = true
@@ -797,7 +776,7 @@ let format_age = (/** @type number */ mtime_s) => {
 	let s = Math.max(0, Date.now() / 1000 - mtime_s)
 	if (s < 60)
 		return 'just now'
-	for (let [unit, secs] of /** @type {[string, number][]} */ ([['y', 31536000], ['d', 86400], ['h', 3600], ['min', 60]])) // eslint-disable-line no-extra-parens
+	for (let [unit, secs] of /** @type {[string, number][]} */ ([['y', 31536000], ['d', 86400], ['h', 3600], ['min', 60]]))
 		if (s >= secs)
 			return Math.floor(s / secs) + unit + ' ago'
 	return ''
@@ -810,12 +789,12 @@ module.exports.show_recently_modified = async (/** @type IndexerClient */ indexe
 	let folder_list = (vscode.workspace.workspaceFolders || []).map(f => ({ name: f.name, path: f.uri.path }))
 	let qp = vscode.window.createQuickPick()
 	qp.matchOnDescription = true
-	;(/** @type {any} */ (qp)).sortByLabel = false // eslint-disable-line no-extra-parens
+	Object.assign(qp, { sortByLabel: false })
 	qp.placeholder = include_ignored ? 'Recently modified files (including ignored)' : 'Recently modified files'
 	qp.busy = true
 	qp.onDidHide(() => qp.dispose())
 	qp.onDidAccept(() => {
-		let item = /** @type {any} */ (qp.selectedItems[0]) // eslint-disable-line no-extra-parens
+		let item = /** @type {any} */ (qp.selectedItems[0])
 		qp.hide()
 		if (item?._path)
 			vscode.commands.executeCommand('vscode.open', vscode.Uri.file(item._path))

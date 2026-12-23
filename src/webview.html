@@ -29,18 +29,16 @@
 			margin: 0;
 			color: var(--vscode-foreground);
 			font-family: var(--vscode-font-family);
-			/* TODO: font-size: var(--vscode-font-size); */
-			font-size: 10.5px;
+			font-size: var(--vscode-font-size);
 		}
 		#app {
 			display: flex;
 			flex-direction: column;
 			height: 100vh;
 		}
-		input, textarea {
-			/* TODO: */
-			font-family: 'Liberation Mono' !important;
-    		font-size: 10px !important;
+		input.vscode-textfield, textarea.vscode-textfield {
+			font-family: var(--vscode-font-family);
+			font-size: var(--vscode-font-size);
 		}
 		/* elements-lite's textfield.css only styles input.vscode-textfield; mirror it for the search textarea */
 		textarea.vscode-textfield {
@@ -157,14 +155,13 @@
 		}
 		.filter-input {
 			width: 100% !important;
-			height: 19px;
-			line-height: 13px;
+			height: 22px;
+			line-height: 16px;
 			padding-top: 2px;
 			padding-bottom: 2px;
 		}
 		.filter-label {
 			color: var(--vscode-descriptionForeground);
-			/* font-size: 11px; */
 			margin-bottom: -2px;
 		}
 		.results-container {
@@ -198,7 +195,6 @@
 			flex: none;
 			padding: 4px 8px;
 			color: var(--vscode-descriptionForeground);
-			/* font-size: 12px; */
 		}
 		.search-progress {
 			flex: none;
@@ -301,13 +297,11 @@
 		}
 		.file-name {
 			font-weight: normal;
-			/* font-size: 13px; */
 			flex: none;
 		}
 		.file-path {
 			margin-left: 6px;
 			color: var(--vscode-descriptionForeground);
-			/* font-size: 12px; */
 			flex: 1;
 		}
 		.badge {
@@ -317,7 +311,6 @@
 			padding: 0 5px;
 			border-radius: 9px;
 			text-align: center;
-			/* font-size: 11px; */
 			line-height: 16px;
 			background: var(--vscode-badge-background);
 			color: var(--vscode-badge-foreground);

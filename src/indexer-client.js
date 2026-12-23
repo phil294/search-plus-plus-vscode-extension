@@ -13,13 +13,14 @@ const HISTORY_METHODS = new Set(['history_search_lines', 'history_search_lines_r
 
 /** @typedef {{worker:import('worker_threads').Worker, pending:Map<number,{resolve:(v:any)=>void, reject:(e:any)=>void}>, terminating?:boolean}} RpcWorker */
 
-/** Extension-host side proxy around the indexing worker threads (a read-write 'writer' and a read-only
- * 'reader'). Writes + control go to the writer, reads to the reader when it's up. Also forwards the
- * workers' log and progress messages to the host. */
+/** Extension-host side proxy around the indexing worker threads (a read-write 'writer', read-only 'reader'
+ * and 'history_reader', and the git history indexer 'vcs'). Writes + control go to the writer, reads to the
+ * readers when they're up. Also forwards the workers' log and progress messages to the host. */
 class IndexerClient {
-	constructor(/** @type import('vscode').ExtensionContext */ context, /** @type {{storage_path:string, verbose:boolean, on_progress:(n:number|null)=>any, on_index_start?:(files:number)=>any, on_vcs_progress?:(p:VcsProgress)=>any, on_vcs_start?:(p:{remaining:number, remaining_branches:number, total:number})=>any, index_params?:{max_index_size?:number, max_avg_line_length?:number}}} */ { storage_path, verbose, on_progress, on_index_start, on_vcs_progress, on_vcs_start, index_params }) {
+	constructor(/** @type import('vscode').ExtensionContext */ context, /** @type {{storage_path:string, verbose:boolean, on_progress:(n:number|null)=>any, on_index_start?:(files:number)=>any, on_upgrade_progress?:(n:number|null)=>any, on_vcs_progress?:(p:VcsProgress)=>any, on_vcs_start?:(p:{remaining:number, remaining_branches:number, total:number})=>any, index_params?:{max_index_size?:number, max_avg_line_length?:number}}} */ { storage_path, verbose, on_progress, on_index_start, on_upgrade_progress, on_vcs_progress, on_vcs_start, index_params }) {
 		this.on_progress = on_progress
 		this.on_index_start = on_index_start
+		this.on_upgrade_progress = on_upgrade_progress
 		this.on_vcs_progress = on_vcs_progress
 		this.on_vcs_start = on_vcs_start
 		this._id = 0
@@ -96,6 +97,8 @@ class IndexerClient {
 			this.on_progress?.(msg.value)
 		else if (msg.type === 'index_start')
 			this.on_index_start?.(msg.files)
+		else if (msg.type === 'upgrade_progress')
+			this.on_upgrade_progress?.(msg.value)
 		else if (msg.type === 'vcs_progress')
 			this.on_vcs_progress?.(msg)
 		else if (msg.type === 'vcs_start')
@@ -137,53 +140,53 @@ class IndexerClient {
 	}
 
 	all_meta_docs() {
-		return /** @type {Promise<import('./indexer').IndexDoc[]>} */ (this.call('all_meta_docs')) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<import('./indexer').IndexDoc[]>} */ (this.call('all_meta_docs'))
 	}
 
 	recent_files(/** @type number */ limit, /** @type boolean */ include_ignored) {
-		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('recent_files', limit, include_ignored)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('recent_files', limit, include_ignored))
 	}
 
 	picker_default_order(/** @type number */ limit) {
-		return /** @type {Promise<string[]>} */ (this.call('picker_default_order', limit)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<string[]>} */ (this.call('picker_default_order', limit))
 	}
 
 	autocomplete_word(/** @type string */ word, /** @type number */ limit) {
-		return /** @type {Promise<string[]>} */ (this.call('autocomplete_word', word, limit)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<string[]>} */ (this.call('autocomplete_word', word, limit))
 	}
 
 	find_paths_by_word(/** @type string */ word, /** @type number */ limit) {
-		return /** @type {Promise<string[]>} */ (this.call('find_paths_by_word', word, limit)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<string[]>} */ (this.call('find_paths_by_word', word, limit))
 	}
 
 	find_paths_fuzzy(/** @type string[] */ tokens, /** @type number */ limit) {
-		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('find_paths_fuzzy', tokens, limit)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{path:string, mtime:number}[]>} */ (this.call('find_paths_fuzzy', tokens, limit))
 	}
 
 	/** Substring search over the line index: matching lines with file path, line number and preview,
 	 * resolved entirely from the DB (no file reads). Files come ranked by relevance (see rank_files). */
 	search_lines(/** @type string */ word, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
-		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines', word, limit, filter)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines', word, limit, filter))
 	}
 
 	/** Like search_lines, but every term only has to occur somewhere in the file. */
 	search_lines_in_files(/** @type string */ word, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
-		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines_in_files', word, filter)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_lines_in_files', word, filter))
 	}
 
 	/** Multi-line literal search (query contains newlines); each match is reported at its first line. */
 	search_block(/** @type string */ query, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
-		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_block', query, limit, filter)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string, score?:number}[]}[], has_more:boolean}>} */ (this.call('search_block', query, limit, filter))
 	}
 
 	/** Regex substring search: the pattern's mandatory literals drive an FTS prefilter, then each
 	 * candidate line is re-tested against the real RegExp. Requires at least one literal. */
 	search_lines_regex(/** @type string */ pattern, /** @type boolean */ case_sensitive, /** @type string[] */ literals, /** @type number */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[]}} */ filter = {}) {
-		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}>} */ (this.call('search_lines_regex', pattern, case_sensitive, literals, limit, filter)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}>} */ (this.call('search_lines_regex', pattern, case_sensitive, literals, limit, filter))
 	}
 
 	find_definition_lines(/** @type string */ word, /** @type number */ limit) {
-		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}>} */ (this.call('find_definition_lines', word, limit)) // eslint-disable-line no-extra-parens
+		return /** @type {Promise<{results:{path:string, matches:{line_number:number, line_text:string}[]}[], has_more:boolean}>} */ (this.call('find_definition_lines', word, limit))
 	}
 
 	set_verbose(/** @type boolean */ v) {
@@ -213,9 +216,9 @@ class IndexerClient {
 	}
 
 	/** Starts (or re-runs) the background git history indexing for these repos (one per git dir). */
-	vcs_sync(/** @type {{git_dir:string, root:string, cwd:string}[]} */ repos) {
+	vcs_sync(/** @type {{git_dir:string, root:string, cwd:string}[]} */ repos, /** @type string */ git_path) {
 		this._vcs ||= this._spawn('vcs')
-		return this._call_on(this._vcs, 'sync', [repos])
+		return this._call_on(this._vcs, 'sync', [repos, git_path])
 	}
 
 	vcs_set_paused(/** @type boolean */ paused) {

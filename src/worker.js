@@ -12,7 +12,7 @@ if (! parentPort)
 	throw new Error('worker.js must be run as a worker_thread')
 
 set_verbose(workerData.verbose)
-// Two instances of this worker run: the 'writer' owns all mutations via its read-write connection; a
+// Three instances of this worker run: the 'writer' owns all mutations via its read-write connection; a
 // 'reader' opens a second, read-only connection to the SAME db so searches/the picker run in parallel
 // with a long index write (WAL lets a reader see the last committed snapshot while the writer works).
 // A 'history_reader' serves the git history queries, so a cold history db never delays a main-index query.
@@ -195,6 +195,19 @@ const methods = {
 // stay responsive between index batches.
 const write_methods = new Set(['sync_files', 'index_files', 'delete_paths', 'set_index_params', 'clear_index'])
 let write_chain = Promise.resolve()
+if (role === 'writer')
+	// first in the chain: indexing waits for the one-time conversion of an older index, searches don't
+	write_chain = write_chain.then(async () => {
+		let post = (/** @type {number|null} */ value) => parentPort?.postMessage({ type: 'upgrade_progress', value })
+		try {
+			if (await indexer.upgrade(post, yield_to_reads))
+				indexer.checkpoint()
+		} catch (e) {
+			log_error('index upgrade failed', String(e?.stack || e))
+		} finally {
+			post(null)
+		}
+	})
 /** Run one RPC and reply. `took Xms` (host side) includes queue-wait; this logs the ACTUAL work time. */
 async function dispatch(/** @type number */ id, /** @type string */ method, /** @type {any[]} */ call_args) {
 	let t = Date.now()

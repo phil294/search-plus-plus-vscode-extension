@@ -134,7 +134,8 @@ function rg_list(/** @type import('vscode').WorkspaceFolder */ folder, /** @type
 		// (no --follow): following them traverses symlinked dirs that point inside the workspace, which
 		// both indexes their target twice (e.g. novi_eeecore -> gastronovi_eeecore) and triggers
 		// "File system loop found" errors. This matches VS Code's own search default.
-		let args = ['--files', '--hidden', '--null', ...extra_args]
+		// --path-separator /: relative paths are joined onto the folder uri, also on Windows
+		let args = ['--files', '--hidden', '--null', '--path-separator', '/', ...extra_args]
 		for (let ex of excludes)
 			args.push('--glob', '!' + ex)
 		let cwd = folder.uri.fsPath
@@ -247,7 +248,7 @@ function rg_content(/** @type import('vscode').WorkspaceFolder */ folder, /** @t
 		// --engine auto: use rg's fast linear Rust engine (which handles `.+`, alternation, etc. without the
 		// catastrophic backtracking / pathological CPU that PCRE2 hits on long minified lines) and fall back
 		// to PCRE2 only for the patterns that truly need it (look-around / backreferences).
-		let args = ['--json', '--hidden', '--engine', 'auto', case_sensitive ? '--case-sensitive' : '--ignore-case', ...indexed_ignore_args()]
+		let args = ['--json', '--hidden', '--path-separator', '/', '--engine', 'auto', case_sensitive ? '--case-sensitive' : '--ignore-case', ...indexed_ignore_args()]
 		for (let g of include.flatMap(to_rg_globs))
 			args.push('--glob', g)
 		for (let g of exclude.flatMap(to_rg_globs))

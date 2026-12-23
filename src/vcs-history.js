@@ -4,9 +4,9 @@
 // survive "Rebuild Index".
 let path = require('path')
 const { existsSync, mkdirSync, rmSync, statSync } = require('fs')
-const { log_debug } = require('./log')
+const { log_debug, log_info } = require('./log')
 const { line_preview, plain_match_index } = require('./util')
-const { Db, build_fts_query, build_path_filter, line_score, rank_files, MAX_QUERY_LEN, MAX_FTS_TOKENS } = require('./indexer')
+const { Db, trigram_query, upgrade_fts_detail_none, build_path_filter, line_score, rank_files, MAX_QUERY_LEN, MAX_FTS_TOKENS } = require('./indexer')
 
 const db_file_name = 'index6-vcs-history.db' // version bump when indexed content changes (history can't be patched up)
 const old_db_file_names = ['index5-vcs-history.db']
@@ -64,7 +64,7 @@ class VcsHistory {
 			this.db.exec('pragma cache_size = -65536; pragma mmap_size = 1073741824; pragma temp_store = memory;')
 		else
 			this.init_db()
-		this._search_path_ok = /** @type {((p:string)=>boolean)|null} */ (null) // eslint-disable-line no-extra-parens
+		this._search_path_ok = /** @type {((p:string)=>boolean)|null} */ (null)
 		this.db.register_function('path_ok', (/** @type any */ p) => this._search_path_ok && ! this._search_path_ok(String(p)) ? 0 : 1)
 		/** @type {Map<string, number>} */
 		this._path_ids = new Map()
@@ -104,7 +104,7 @@ class VcsHistory {
 			create table if not exists vcs_deleted_path(path_id integer primary key, commit_id integer not null);
 			create table if not exists vcs_line(id integer primary key, h integer not null unique, path_id integer not null, line_no integer not null, commit_id integer not null, stash integer not null, text text not null);
 			create index if not exists idx_vcs_line_stash on vcs_line(commit_id) where stash = 1;
-			create virtual table if not exists vcs_line_fts using fts5(text, content='', tokenize='trigram', contentless_delete=1);
+			create virtual table if not exists vcs_line_fts using fts5(text, content='', tokenize='trigram', contentless_delete=1, detail=none);
 			create trigger if not exists vcs_line_ai after insert on vcs_line begin
 				insert into vcs_line_fts(rowid, text) values (new.id, new.text);
 			end;
@@ -117,7 +117,7 @@ class VcsHistory {
 			create table if not exists vcs_bline_member(branch_id integer not null, line_id integer not null, line_no integer not null, primary key(branch_id, line_id)) without rowid;
 			create index if not exists idx_vcs_bline_member_line on vcs_bline_member(line_id);
 			create table if not exists vcs_branch_path(branch_id integer not null, path_id integer not null, primary key(branch_id, path_id)) without rowid;
-			create virtual table if not exists vcs_bline_fts using fts5(text, content='', tokenize='trigram', contentless_delete=1);
+			create virtual table if not exists vcs_bline_fts using fts5(text, content='', tokenize='trigram', contentless_delete=1, detail=none);
 			create trigger if not exists vcs_bline_ai after insert on vcs_bline begin
 				insert into vcs_bline_fts(rowid, text) values (new.id, new.text);
 			end;
@@ -130,6 +130,17 @@ class VcsHistory {
 			this.db.run("update or ignore vcs_path set path = rtrim(path, char(9)) where path like '%' || char(9)")
 			this.db.run('pragma user_version = 1')
 		}
+	}
+
+	/** Converts the line indexes of a history db from before detail=none, from the stored line texts (no git runs).
+	 * @returns whether it ran to completion */
+	async upgrade(/** @type {(progress:number, took_ms:number)=>Promise<boolean|void>} */ on_batch) {
+		let t = Date.now()
+		let lines = await upgrade_fts_detail_none(this.db, 'vcs_line_fts', 'vcs_line', on_batch)
+		let blines = await upgrade_fts_detail_none(this.db, 'vcs_bline_fts', 'vcs_bline', on_batch)
+		if (lines || blines)
+			log_info(`vcs history: index upgrade done in ${((Date.now() - t) / 1000).toFixed(1)}s`)
+		return lines || blines
 	}
 
 	size_bytes() {
@@ -182,7 +193,7 @@ class VcsHistory {
 		let remaining = []
 		this.db._db.transaction(() => {
 			for (let c of todo) {
-				let other = /** @type {{id:number}|undefined} */ (find.get(c.hash, repo_id, KIND_COMMIT)) // eslint-disable-line no-extra-parens
+				let other = /** @type {{id:number}|undefined} */ (find.get(c.hash, repo_id, KIND_COMMIT))
 				if (other)
 					mark.run(other.id, c.id)
 				else
@@ -317,7 +328,7 @@ class VcsHistory {
 				let pid = this.path_id(repo_id, l.rel)
 				let h = hash53(pid + '\0' + l.text)
 				ins_line.run(h, pid, l.text)
-				ins_member.run(branch_id, /** @type {any} */ (line_id.get(h)).id, l.line_no) // eslint-disable-line no-extra-parens
+				ins_member.run(branch_id, /** @type {any} */ (line_id.get(h)).id, l.line_no)
 			}
 			for (let rel of added_paths)
 				ins_path.run(branch_id, this.path_id(repo_id, rel))
@@ -380,12 +391,17 @@ class VcsHistory {
 				case when l.stash = 1 then c.ref end as ref, case when l.stash = 1 then c.subject end as subject
 			from vcs_line_fts fts inner join vcs_line l on l.id = fts.rowid inner join vcs_path p on p.id = l.path_id
 			inner join repo r on r.id = p.repo_id inner join vcs_commit c on c.id = l.commit_id
-			where fts.text match ?${filter_sql}${repo_filter.commit} limit ?`
-		// a line on several branches is reported once, for the most recently updated branch (bare columns of max())
-		let branch = `select r.root || '/' || p.path as path, m.line_no as line_no, b.text as text, br.tip as hash, max(br.date) as date, ${KIND_BRANCH} as kind, r.git_dir as git_dir, p.path as rel, coalesce(br.label, br.ref) as ref, null as subject
-			from vcs_bline_fts fts inner join vcs_bline b on b.id = fts.rowid inner join vcs_path p on p.id = b.path_id inner join repo r on r.id = p.repo_id
-			inner join vcs_bline_member m on m.line_id = b.id inner join vcs_branch br on br.id = m.branch_id and br.hidden = 0 and br.tip is not null
-			where fts.text match ?${filter_sql}${repo_filter.repo} group by b.id limit ?`
+			where fts.vcs_line_fts match ?${filter_sql}${repo_filter.commit} limit ?`
+		// a line on several branches is reported once, for the most recently updated branch. Picked per line by a
+		// subquery: a `group by` over the joined branches would collect every candidate before the limit applies
+		let branch = `select r.root || '/' || p.path as path, m.line_no as line_no, x.text as text, br.tip as hash, br.date as date, ${KIND_BRANCH} as kind, r.git_dir as git_dir, p.path as rel, coalesce(br.label, br.ref) as ref, null as subject
+			from (
+				select b.id as id, b.path_id as path_id, b.text as text, (select m2.branch_id from vcs_bline_member m2 inner join vcs_branch br2 on br2.id = m2.branch_id and br2.hidden = 0 and br2.tip is not null
+					where m2.line_id = b.id order by br2.date desc limit 1) as branch_id
+				from vcs_bline_fts fts inner join vcs_bline b on b.id = fts.rowid where fts.vcs_bline_fts match ?
+			) x inner join vcs_path p on p.id = x.path_id inner join repo r on r.id = p.repo_id
+			inner join vcs_branch br on br.id = x.branch_id inner join vcs_bline_member m on m.branch_id = x.branch_id and m.line_id = x.id
+			where 1${filter_sql}${repo_filter.repo} limit ?`
 		this._search_path_ok = path_ok
 		try {
 			return [...this.db.all(removed, [fts_query, limit]), ...this.db.all(branch, [fts_query, limit])]
@@ -401,7 +417,7 @@ class VcsHistory {
 			line_number: Number(row.line_no),
 			line_text: line_preview(text, at),
 			score,
-			vcs: /** @type {VcsInfo} */ ({ git_dir: String(row.git_dir), hash: String(row.hash), date: Number(row.date), kind: Number(row.kind), rel: String(row.rel), ref: row.ref ? String(row.ref) : undefined, subject: row.subject ? String(row.subject) : undefined }), // eslint-disable-line no-extra-parens
+			vcs: /** @type {VcsInfo} */ ({ git_dir: String(row.git_dir), hash: String(row.hash), date: Number(row.date), kind: Number(row.kind), rel: String(row.rel), ref: row.ref ? String(row.ref) : undefined, subject: row.subject ? String(row.subject) : undefined }),
 		}
 	}
 
@@ -409,11 +425,11 @@ class VcsHistory {
 	search_lines(/** @type {string} */ word, /** @type {number} */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
 		let start = Date.now()
 		word = String(word).slice(0, MAX_QUERY_LEN)
-		let fts_query = build_fts_query(word)
+		let words = word.split(/\s+/).filter(Boolean)
+		let fts_query = trigram_query(words.slice(0, MAX_FTS_TOKENS))
 		if (! fts_query)
 			return { results: [], has_more: false }
 		let case_sensitive = !! filter.case_sensitive
-		let words = word.split(/\s+/).filter(Boolean)
 		let words_match = case_sensitive ? words : words.map(w => w.toLowerCase())
 		let line_re = new RegExp('^' + words.map(w => '(?=[^\\n]*' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')').join('') + '[^\\n]*$', case_sensitive ? '' : 'i')
 		let seq_re = new RegExp(words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? '' : 'i')
@@ -422,7 +438,7 @@ class VcsHistory {
 		let rows = this._history_rows(fts_query, limit, path_ok, has_path_filter, filter.roots)
 		// complete matches first, so the limit can't be used up by scattered hits (as in search_lines)
 		if (words.length > 1) {
-			let phrase_rows = this._history_rows('"' + words.join(' ').replace(/"/g, '""') + '"', limit, path_ok, has_path_filter, filter.roots)
+			let phrase_rows = this._history_rows(trigram_query([words.join(' ')]), limit, path_ok, has_path_filter, filter.roots)
 			let seen = new Set(phrase_rows.map(r => r.path + '\n' + r.line_no + '\n' + r.hash))
 			rows = [...phrase_rows, ...rows.filter(r => ! seen.has(r.path + '\n' + r.line_no + '\n' + r.hash))]
 		}
@@ -451,7 +467,9 @@ class VcsHistory {
 		} catch {
 			return { results: [], has_more: false }
 		}
-		let fts_query = literals.map(l => '"' + l.slice(0, MAX_QUERY_LEN).replace(/"/g, '""') + '"').slice(0, MAX_FTS_TOKENS).join(' AND ')
+		let fts_query = trigram_query(literals.slice(0, MAX_FTS_TOKENS))
+		if (! fts_query)
+			return { results: [], has_more: false }
 		let has_path_filter = !! (filter.include?.length || filter.exclude?.length)
 		let rows = this._history_rows(fts_query, limit * 10, build_path_filter(filter), has_path_filter, filter.roots)
 		/** @type {Map<string, any[]>} */
@@ -486,13 +504,13 @@ class VcsHistory {
 			} catch {
 				return []
 			}
-			fts_query = literals.map(l => '"' + l.slice(0, MAX_QUERY_LEN).replace(/"/g, '""') + '"').slice(0, MAX_FTS_TOKENS).join(' AND ')
+			fts_query = trigram_query(literals.slice(0, MAX_FTS_TOKENS))
 			let r = re
 			match_at = line => r.exec(line)?.index ?? -1
 			accept = msg => r.test(msg)
 		} else {
 			query = String(query).slice(0, MAX_QUERY_LEN)
-			fts_query = build_fts_query(query)
+			fts_query = trigram_query(query.split(/\s+/).filter(Boolean).slice(0, MAX_FTS_TOKENS))
 			let terms = query.split(/\s+/).filter(Boolean).map(t => case_sensitive ? t : t.toLowerCase())
 			let norm = (/** @type string */ s) => case_sensitive ? s : s.toLowerCase()
 			match_at = line => terms.some(t => norm(line).includes(t)) ? plain_match_index(line, terms, case_sensitive) : -1
@@ -559,7 +577,7 @@ class VcsHistory {
 			where ${where}${repo_filter.repo} group by p.id order by length(p.path) limit ?`, params)
 		return [...deleted, ...on_branches].map(r => ({
 			path: String(r.path),
-			vcs: /** @type {VcsInfo} */ ({ git_dir: String(r.git_dir), hash: String(r.hash), date: Number(r.date), kind: r.ref ? KIND_BRANCH : KIND_COMMIT, rel: String(r.rel), ref: r.ref ? String(r.ref) : undefined }), // eslint-disable-line no-extra-parens
+			vcs: /** @type {VcsInfo} */ ({ git_dir: String(r.git_dir), hash: String(r.hash), date: Number(r.date), kind: r.ref ? KIND_BRANCH : KIND_COMMIT, rel: String(r.rel), ref: r.ref ? String(r.ref) : undefined }),
 		}))
 	}
 

@@ -3,7 +3,7 @@ const { mkdirSync, existsSync, rmSync, readFileSync } = require('fs')
 const micromatch = require('micromatch')
 const { log_debug, log_info, log_error, log_warn } = require('./log')
 const { word_split_regex } = require('./global')
-const { line_preview, plain_match_index, is_deprioritized_path, block_regex } = require('./util')
+const { line_preview, plain_match_index, is_deprioritized_path, block_regex, fs_path } = require('./util')
 const BetterSqlite3 = require('better-sqlite3')
 
 // A single index_docs() call blocks the worker thread synchronously (better-sqlite3 is sync).
@@ -20,6 +20,11 @@ const MAX_QUERY_LEN = 1000
 // And a cap on how many whitespace-separated tokens drive the FTS phrase, so pasting a file full of
 // spaces can't AND together thousands of phrases. The full token set is still enforced by the re-check.
 const MAX_FTS_TOKENS = 32
+// The trigram indexes are detail=none (no positions, ~1/3 the size), which can't do phrase queries: a substring
+// becomes the AND of its trigrams, a superset the line re-check narrows down. Long strings use a spread sample.
+const MAX_FTS_TRIGRAMS = 48
+// search_lines pages through FTS candidates until `limit` lines pass the re-check, up to this many times `limit`
+const max_candidate_factor = 5
 
 // Caps for search_lines_in_files (terms anywhere in a file), which can't stream a LIMIT like search_lines.
 const files_search_max_files = 200
@@ -138,7 +143,7 @@ module.exports.Indexer = class {
 		// common term + `include: *.js` returned nothing because the first LIMIT rows (rowid order) were
 		// all non-js files and got discarded before any js file was reached. The predicate is swapped in
 		// per query via _search_path_ok; _search_scan_count records how many rows it examined (diagnostics).
-		this._search_path_ok = /** @type {((p:string)=>boolean)|null} */ (null) // eslint-disable-line no-extra-parens
+		this._search_path_ok = /** @type {((p:string)=>boolean)|null} */ (null)
 		this._search_scan_count = 0
 		this.db.register_function('path_ok', (/** @type any */ p) => {
 			this._search_scan_count++
@@ -182,9 +187,8 @@ module.exports.Indexer = class {
 	init_db() {
 		// Schema (fts5 docs @ sqlite.org/fts5.html):
 		//   file          — one row per indexed path (+ mtime and the content-indexed intent flag).
-		//   file_content  — the word list per file (case-preserved + lowercased) powering autocomplete
-		//                   and go-to-definition. sqlite's case-insensitivity is ascii-only without ICU,
-		//                   so we store both forms; fts trigram can't do whole-word/frequency lookups.
+		//   file_content  — the word list per file powering autocomplete and go-to-definition, indexed
+		//                   case-insensitively (ascii-only without ICU); fts trigram can't do whole-word/frequency lookups.
 		//   line          — one row per non-empty source line (file_id, 1-based line_no, text). Storing
 		//                   the line text lets a search return the matching file + line number + preview
 		//                   directly from the index, with NO file reads at query time.
@@ -204,12 +208,10 @@ module.exports.Indexer = class {
 			pragma mmap_size = 2147483648;
 			${this.extra_pragmas}
 			create table if not exists file(id integer primary key autoincrement, path text unique, mtime number, content_indexed integer);
-			create table if not exists file_content(file_id integer references file(id) on delete cascade on update restrict, word text, word_lower text, primary key (file_id, word)) without rowid;
-			create index if not exists idx_file_content_word on file_content(word);
-			create index if not exists idx_file_content_word_lower on file_content(word_lower);
+			create table if not exists file_content(file_id integer references file(id) on delete cascade on update restrict, word text, primary key (file_id, word)) without rowid;
 			create table if not exists line(id integer primary key, file_id integer references file(id) on delete cascade on update restrict, line_no integer, text text);
 			create index if not exists idx_line_file_id on line(file_id);
-			create virtual table if not exists line_search_fts_trigram using FTS5(text, content='', tokenize='trigram', contentless_delete=1);
+			create virtual table if not exists line_search_fts_trigram using FTS5(text, content='', tokenize='trigram', contentless_delete=1, detail=none);
 			create trigger if not exists line_ai after insert on line begin
 				insert into line_search_fts_trigram(rowid, text) values (new.id, new.text);
 			end;
@@ -217,6 +219,33 @@ module.exports.Indexer = class {
 				delete from line_search_fts_trigram where rowid = old.id;
 			end;
 		`)
+		// an index from before the word table change gets it in upgrade() instead of blocking startup here
+		if (! this._has_word_lower())
+			this.create_word_indexes()
+	}
+
+	_has_word_lower() {
+		return this.db.all('pragma table_info(file_content)').some(c => c.name === 'word_lower')
+	}
+
+	/** One-time conversion of an index from an older schema (detail=full trigram index, word table with a
+	 * lowercased copy) without re-reading any file. Searches keep working on the old tables meanwhile.
+	 * @returns whether anything was converted */
+	async upgrade(/** @type {(p:number)=>void} */ on_progress, /** @type {()=>Promise<void>} */ yield_fn) {
+		let t = Date.now()
+		let fts = await upgrade_fts_detail_none(this.db, 'line_search_fts_trigram', 'line', async p => {
+			on_progress(p * 0.8)
+			await yield_fn()
+		})
+		let words = this._has_word_lower()
+		if (words) {
+			on_progress(0.8)
+			this.db.exec('drop index if exists idx_file_content_word; drop index if exists idx_file_content_word_lower; alter table file_content drop column word_lower')
+			this.create_word_indexes()
+		}
+		if (fts || words)
+			log_info(`index upgrade (${[fts && 'trigram index', words && 'word table'].filter(Boolean).join(', ')}) done in ${((Date.now() - t) / 1000).toFixed(1)}s`)
+		return fts || words
 	}
 
 	/** Read-only connection setup: only connection-local pragmas (no schema/journal writes). The writer
@@ -233,11 +262,11 @@ module.exports.Indexer = class {
 	 * key. Recreate with create_word_indexes() once done; building an index in one sorted pass is far
 	 * cheaper than maintaining it across millions of random per-row inserts. Full-scan use only. */
 	drop_word_indexes() {
-		this.db.exec('drop index if exists idx_file_content_word; drop index if exists idx_file_content_word_lower;')
+		this.db.exec('drop index if exists idx_file_content_word_nocase;')
 	}
 
 	create_word_indexes() {
-		this.db.exec('create index if not exists idx_file_content_word on file_content(word); create index if not exists idx_file_content_word_lower on file_content(word_lower);')
+		this.db.exec('create index if not exists idx_file_content_word_nocase on file_content(word collate nocase);')
 	}
 
 	/** Wipe every indexed file and its content. Used by the manual "Rebuild Index" command so the next
@@ -315,7 +344,7 @@ module.exports.Indexer = class {
 				let file_id = new_id_by_path[doc.path]
 				let lines = String(doc.text).split('\n')
 				for (let i = 0; i < lines.length; i++) {
-					let text = /** @type {string} */ (lines[i]) // eslint-disable-line no-extra-parens
+					let text = /** @type {string} */ (lines[i])
 					if (text.charCodeAt(text.length - 1) === 13) // strip a trailing \r from CRLF files
 						text = text.slice(0, -1)
 					if (text.length < 3) // trigram tokenizer emits nothing for <3 chars, so such a line can never match
@@ -336,19 +365,13 @@ module.exports.Indexer = class {
 			if (line_remainder.length)
 				this.db.run(`insert into line (file_id, line_no, text) values ${new Array(line_remainder.length).fill('(?,?,?)').join(',')}`, line_remainder.flat())
 			t_fts = Date.now()
-			// And this requires manual splitting. We need both due to
-			// case presevation, unfortunately.
+			// And this requires manual splitting.
 			let docs_with_words = content_docs.map(doc => ({
 				path: doc.path,
 				words: [...new Set((String(doc.text).match(this.word_split_regex) || [])
 					.filter(w => w.length >= this.min_word_length))],
 			}))
-			// let total_words = docs_with_words.reduce((sum, doc) => sum + doc.words.length, 0)
-			// let double_qmarks_words = new Array(total_words).fill('(?,?)').join(',')
-			// this.db.run(`insert or ignore into file_content (file_id, word) values ${double_qmarks_words}`,
-			// we need to store both as sqlite's case insensitivity is purely ascii-based unless you install icu
-			// which is not included in the bundled sqlite build
-			let rows = docs_with_words.flatMap(doc => doc.words.map(word => [new_id_by_path[doc.path], word, word.toLowerCase()]))
+			let rows = docs_with_words.flatMap(doc => doc.words.map(word => [new_id_by_path[doc.path], word]))
 			word_count = rows.length
 			// Reusing ONE prepared multi-row insert is dramatically faster than re-preparing a fresh
 			// statement per chunk: statement preparation (not the actual b-tree insert) dominated indexing
@@ -358,14 +381,14 @@ module.exports.Indexer = class {
 			log_debug(`Inserting total ${rows.length} words = ${Math.ceil(rows.length / rows_per_chunk)} chunks into file_content`)
 			let full_chunks = Math.floor(rows.length / rows_per_chunk)
 			if (full_chunks) {
-				let stmt = this.db.prepare(`insert or ignore into file_content (file_id, word, word_lower) values ${new Array(rows_per_chunk).fill('(?,?,?)').join(',')}`)
+				let stmt = this.db.prepare(`insert or ignore into file_content (file_id, word) values ${new Array(rows_per_chunk).fill('(?,?)').join(',')}`)
 				for (let i = 0; i < full_chunks; i++)
 					stmt.run(rows.slice(i * rows_per_chunk, (i + 1) * rows_per_chunk).flat())
 				stmt.finalize()
 			}
 			let remainder = rows.slice(full_chunks * rows_per_chunk)
 			if (remainder.length)
-				this.db.run(`insert or ignore into file_content (file_id, word, word_lower) values ${new Array(remainder.length).fill('(?,?,?)').join(',')}`, remainder.flat())
+				this.db.run(`insert or ignore into file_content (file_id, word) values ${new Array(remainder.length).fill('(?,?)').join(',')}`, remainder.flat())
 			t_words = Date.now()
 		}
 		// TODO: insert into fts(fts) values ('optimize')
@@ -410,7 +433,7 @@ module.exports.Indexer = class {
 			row.content_indexed = !! row.content_indexed
 		}
 		// TODO: indexdoc has a .text prop ...?
-		return /** @type {IndexDoc[]} */ (rows) // eslint-disable-line no-extra-parens
+		return /** @type {IndexDoc[]} */ (rows)
 	}
 
 	/** The `limit` most recently modified files. Without `include_ignored`, files recorded name-only
@@ -428,11 +451,10 @@ module.exports.Indexer = class {
 	autocomplete_word(/** @type string */ word, /** @type number */ limit) {
 		log_debug('autocompleting', word, 'with limit', limit)
 		let start = Date.now()
-		// Prefix lookup over the word table, ordered by document frequency. file_content stores each word
-		// lowercased (indexed) alongside its case-preserved form, so a `glob` prefix on word_lower is a
-		// fast indexed scan; the trigram index can't serve this (its terms are three-letter fragments).
-		let words = this.db.all('select word from file_content where word_lower glob ? group by word order by count(*) desc limit ?',
-			[word.toLowerCase() + '*', limit])
+		// Prefix lookup over the word table, ordered by document frequency. A prefix LIKE is a range scan on the
+		// nocase word index; the trigram index can't serve this (its terms are three-letter fragments).
+		let words = this.db.all("select word from file_content where word like ? escape '\\' group by word order by count(*) desc limit ?",
+			[word.replace(/[\\%_]/g, ch => '\\' + ch) + '%', limit])
 			.map(r => r.word)
 		log_debug(`autocomplete search time: ${(Date.now() - start) / 1000} seconds`)
 		return words
@@ -441,7 +463,8 @@ module.exports.Indexer = class {
 	find_paths_by_word(/** @type string */ word, /** @type number */ limit) {
 		let start = Date.now()
 		log_debug('find paths by word', word)
-		let paths = this.db.all('select path from file_content left join file on file.id = file_content.file_id where word = ? limit ?', [word, limit])
+		// `collate nocase` uses the word index, the second comparison keeps the lookup case-sensitive
+		let paths = this.db.all('select path from file_content left join file on file.id = file_content.file_id where word = ? collate nocase and word = ? limit ?', [word, word, limit])
 			.map(r => r.path)
 		log_debug(`find paths search time: ${(Date.now() - start) / 1000} seconds`)
 		return paths.map(p => String(p))
@@ -476,7 +499,8 @@ module.exports.Indexer = class {
 	search_lines(/** @type {string} */ word, /** @type {number} */ limit, /** @type {{include?:string[], exclude?:string[], roots?:string[], case_sensitive?:boolean}} */ filter = {}) {
 		let start = Date.now()
 		word = String(word).slice(0, MAX_QUERY_LEN) // guard against an OOM-inducing trigram phrase (see MAX_QUERY_LEN)
-		let fts_query = build_fts_query(word)
+		let words = word.split(/\s+/).filter(Boolean)
+		let fts_query = trigram_query(words.slice(0, MAX_FTS_TOKENS))
 		if (! fts_query)
 			return { results: [], has_more: false }
 		// Case sensitivity is set explicitly by the caller (a UI toggle), not inferred. The trigram index
@@ -484,7 +508,6 @@ module.exports.Indexer = class {
 		// re-checked with a same-line regex (a lookahead per word). The line text is already in hand, so
 		// this costs nothing extra and keeps precision identical to a literal scan.
 		let case_sensitive = !! filter.case_sensitive
-		let words = word.split(/\s+/).filter(Boolean)
 		let words_match = case_sensitive ? words : words.map(w => w.toLowerCase())
 		let line_re = new RegExp('^' + words.map(w => '(?=[^\\n]*' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')').join('') + '[^\\n]*$', case_sensitive ? '' : 'i')
 		let path_ok = build_path_filter(filter)
@@ -495,21 +518,32 @@ module.exports.Indexer = class {
 		let has_include = !! (filter.include && filter.include.length)
 		let has_exclude = !! (filter.exclude && filter.exclude.length)
 		let has_path_filter = has_include || has_exclude
-		let sql = 'select f.path as path, l.line_no as line_no, l.text as text from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.text match ?'
+		let sql = 'select fts.rowid as rowid, f.path as path, l.line_no as line_no, l.text as text from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.line_search_fts_trigram match ? and fts.rowid > ?'
 		if (has_path_filter) {
 			sql += ' and path_ok(f.path)'
 			this._search_path_ok = path_ok
 		}
-		// No `order by rank`: ranking forces SQLite to materialise and sort the ENTIRE match set, whereas an
-		// unordered query streams the first `limit` rows and stops. Rows arrive in rowid (file/line) order.
-		sql += ' limit ?'
+		// No `order by rank`: ranking forces SQLite to materialise and sort the ENTIRE match set, whereas rowid order
+		// (file/line order) streams the first `limit` rows and stops.
+		sql += ' order by fts.rowid limit ?'
 		this._search_scan_count = 0
-		let rows = this.db.all(sql, [fts_query, limit])
-		let fetched = rows.length
+		// trigram candidates aren't all real matches: page on until `limit` lines pass the re-check
+		let rows = []
+		let verified = 0
+		let exhausted = false
+		for (let after = 0; ;) {
+			let page = this.db.all(sql, [fts_query, after, limit])
+			rows.push(...page)
+			verified += page.filter(r => line_re.test(String(r.text))).length
+			exhausted = page.length < limit
+			if (exhausted || verified >= limit || rows.length >= limit * max_candidate_factor)
+				break
+			after = Number(page[page.length - 1].rowid)
+		}
 		// Complete matches first: the AND query's limit can be exhausted by scattered hits (e.g. long lines)
 		// before any line containing the whole phrase, so fetch the phrase separately and put it in front.
 		if (words.length > 1) {
-			let phrase_rows = this.db.all(sql, ['"' + words.join(' ').replace(/"/g, '""') + '"', limit])
+			let phrase_rows = this.db.all(sql, [trigram_query([words.join(' ')]), 0, limit])
 			if (phrase_rows.length) {
 				let seen = new Set(phrase_rows.map(r => r.path + '\n' + r.line_no))
 				rows = [...phrase_rows, ...rows.filter(r => ! seen.has(r.path + '\n' + r.line_no))]
@@ -521,7 +555,7 @@ module.exports.Indexer = class {
 		/** @type {Map<string, {line_number:number, line_text:string, score:number}[]>} */
 		let by_path = new Map()
 		let total_matches = 0
-		let has_more = fetched >= limit
+		let has_more = ! exhausted
 		let seq_re = new RegExp(words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? '' : 'i')
 		for (let row of rows) {
 			let text = String(row.text)
@@ -554,11 +588,11 @@ module.exports.Indexer = class {
 		let terms = [...new Set(case_sensitive ? words : words.map(w => w.toLowerCase()))]
 		// The FTS drives candidate files via ONE term, the rarest: intersecting the FTS hits of several common
 		// terms costs seconds, whereas reading a candidate file's lines via idx_line_file_id is cheap.
-		let phrase = (/** @type string */ t) => '"' + t.replace(/"/g, '""') + '"'
-		let counts = terms.filter(t => t.length >= 3).map(t => ({ t, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [phrase(t)]).n) }))
+		let counts = terms.map(t => ({ t, q: trigram_query([t]) })).filter(c => c.q)
+			.map(c => ({ ...c, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [c.q]).n) }))
 		if (! counts.length || counts.some(c => c.n === 0))
 			return { results: [], has_more: false }
-		let driver = counts.reduce((a, b) => b.n !== a.n ? b.n < a.n ? b : a : b.t.length > a.t.length ? b : a).t
+		let driver = counts.reduce((a, b) => b.n !== a.n ? b.n < a.n ? b : a : b.t.length > a.t.length ? b : a)
 		let path_ok = build_path_filter(filter)
 		let seq_re = new RegExp(terms.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), case_sensitive ? '' : 'i')
 		/** @type {Map<string, {line_number:number, line_text:string, score:number}[]>} */
@@ -574,7 +608,7 @@ module.exports.Indexer = class {
 					has_more = true
 					return
 				}
-				let hits = this.db.all('select fts.rowid as rowid, l.file_id as file_id from line_search_fts_trigram fts inner join line l on l.id = fts.rowid where fts.text match ? and fts.rowid > ? order by fts.rowid limit 2000',
+				let hits = this.db.all('select fts.rowid as rowid, l.file_id as file_id from line_search_fts_trigram fts inner join line l on l.id = fts.rowid where fts.line_search_fts_trigram match ? and fts.rowid > ? order by fts.rowid limit 2000',
 					[fts_query, after])
 				if (! hits.length)
 					return
@@ -623,10 +657,10 @@ module.exports.Indexer = class {
 		}
 		// files with the exact phrase first, so the strongest matches can't be cut off by the file cap
 		if (words.length > 1)
-			scan(phrase(words.join(' ')))
-		scan(phrase(driver))
+			scan(trigram_query([words.join(' ')]))
+		scan(driver.q)
 		let results = rank_files(by_path)
-		log_debug(`search_lines_in_files: ${Date.now() - start}ms, driver "${driver}", checked ${checked.size} files (${scanned_files} after path filter) -> ${results.length} files${has_more ? ' (truncated)' : ''}`)
+		log_debug(`search_lines_in_files: ${Date.now() - start}ms, driver "${driver.t}", checked ${checked.size} files (${scanned_files} after path filter) -> ${results.length} files${has_more ? ' (truncated)' : ''}`)
 		return { results, has_more }
 	}
 
@@ -638,14 +672,13 @@ module.exports.Indexer = class {
 		let case_sensitive = !! filter.case_sensitive
 		let lines = String(query).slice(0, MAX_QUERY_LEN).replace(/\r\n/g, '\n').split('\n')
 		let block_re = block_regex(lines.join('\n'), case_sensitive)
-		let phrase = (/** @type string */ t) => '"' + t.replace(/"/g, '""') + '"'
-		let counts = [...new Set(lines.map(l => l.trim()).filter(l => l.length >= 3))]
-			.map(t => ({ t, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [phrase(t)]).n) }))
+		let counts = [...new Set(lines.map(l => l.trim()))].map(t => ({ t, q: trigram_query([t]) })).filter(c => c.q)
+			.map(c => ({ ...c, n: Number(this.db.get('select count(*) as n from (select rowid from line_search_fts_trigram where line_search_fts_trigram match ? limit 5000)', [c.q]).n) }))
 		if (! counts.length || counts.some(c => c.n === 0))
 			return { results: [], has_more: false }
-		let driver = counts.reduce((a, b) => b.n < a.n ? b : a).t
+		let driver = counts.reduce((a, b) => b.n < a.n ? b : a)
 		let path_ok = build_path_filter(filter)
-		let files = this.db.all('select distinct f.path as path from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.text match ? limit ?', [phrase(driver), block_search_max_candidates])
+		let files = this.db.all('select distinct f.path as path from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.line_search_fts_trigram match ? limit ?', [driver.q, block_search_max_candidates])
 			.map(r => String(r.path)).filter(p => path_ok(p))
 		/** @type {Map<string, {line_number:number, line_text:string, score:number}[]>} */
 		let by_path = new Map()
@@ -658,7 +691,7 @@ module.exports.Indexer = class {
 			}
 			let text
 			try {
-				text = readFileSync(file_path, 'utf8')
+				text = readFileSync(fs_path(file_path), 'utf8')
 			} catch {
 				continue // deleted since indexing
 			}
@@ -685,7 +718,7 @@ module.exports.Indexer = class {
 				by_path.set(file_path, matches)
 		}
 		let results = rank_files(by_path)
-		log_debug(`search_block: ${Date.now() - start}ms, ${lines.length} lines, driver "${driver}", ${files.length} candidate files -> ${results.length} files, ${total_matches} matches${has_more ? ' (truncated)' : ''}`)
+		log_debug(`search_block: ${Date.now() - start}ms, ${lines.length} lines, driver "${driver.t}", ${files.length} candidate files -> ${results.length} files, ${total_matches} matches${has_more ? ' (truncated)' : ''}`)
 		return { results, has_more }
 	}
 
@@ -705,12 +738,14 @@ module.exports.Indexer = class {
 			log_debug('search_lines_regex: invalid pattern ' + String(e))
 			return { results: [], has_more: false }
 		}
-		let fts_query = literals.map(l => '"' + l.slice(0, MAX_QUERY_LEN).replace(/"/g, '""') + '"').slice(0, MAX_FTS_TOKENS).join(' AND ')
+		let fts_query = trigram_query(literals.slice(0, MAX_FTS_TOKENS))
+		if (! fts_query)
+			return { results: [], has_more: false }
 		let path_ok = build_path_filter(filter)
 		let has_include = !! (filter.include && filter.include.length)
 		let has_exclude = !! (filter.exclude && filter.exclude.length)
 		let has_path_filter = has_include || has_exclude
-		let sql = 'select f.path as path, l.line_no as line_no, l.text as text from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.text match ?'
+		let sql = 'select f.path as path, l.line_no as line_no, l.text as text from line_search_fts_trigram fts inner join line l on l.id = fts.rowid inner join file f on f.id = l.file_id where fts.line_search_fts_trigram match ?'
 		if (has_path_filter) {
 			sql += ' and path_ok(f.path)'
 			this._search_path_ok = path_ok
@@ -755,7 +790,7 @@ module.exports.Indexer = class {
 	 * word (via the case-preserved word table). Resolved straight from the line index — no file reads. */
 	find_definition_lines(/** @type {string} */ word, /** @type {number} */ limit) {
 		let like = '%' + word.replace(/[\\%_]/g, ch => '\\' + ch) + '%'
-		let rows = this.db.all("select f.path as path, l.line_no as line_no, l.text as text from file_content fc inner join line l on l.file_id = fc.file_id inner join file f on f.id = fc.file_id where fc.word = ? and l.text like ? escape '\\' limit ?", [word, like, limit])
+		let rows = this.db.all("select f.path as path, l.line_no as line_no, l.text as text from file_content fc inner join line l on l.file_id = fc.file_id inner join file f on f.id = fc.file_id where fc.word = ? collate nocase and fc.word = ? and l.text like ? escape '\\' limit ?", [word, word, like, limit])
 		/** @type {Map<string, {line_number:number, line_text:string}[]>} */
 		let by_path = new Map()
 		for (let row of rows) {
@@ -771,13 +806,52 @@ module.exports.Indexer = class {
 	}
 }
 
-/** FTS5 query string for a user query: AND of quoted trigram phrases. FTS5 has its own query syntax
- * (`-` = NOT, `:` = column filter, `.`/`"` special), so a raw query like `focus-visible` or `a.b` is a
- * syntax error; quoting each whitespace token as a string literal (doubling internal quotes) turns it
- * into a substring phrase under the trigram tokenizer. Returns '' when the query has no usable tokens. */
-function build_fts_query(/** @type string */ word) {
-	return word.trim().split(/\s+/).filter(Boolean).slice(0, MAX_FTS_TOKENS)
-		.map(t => '"' + t.slice(0, MAX_QUERY_LEN).replace(/"/g, '""') + '"').join(' ')
+/** FTS5 query for literal substrings: the AND of their trigrams, each quoted as a string so FTS5 query syntax
+ * (`-`, `:`, `.`, `"`) can't break it. Strings under 3 chars add nothing (the re-check enforces them).
+ * Returns '' when no string has a trigram. */
+function trigram_query(/** @type string[] */ strings) {
+	/** @type {Map<string, string>} */
+	let grams = new Map()
+	for (let s of strings) {
+		let chars = Array.from(s.slice(0, MAX_QUERY_LEN))
+		for (let i = 0; i + 3 <= chars.length; i++) {
+			let g = chars.slice(i, i + 3).join('')
+			grams.set(g.toLowerCase(), g)
+		}
+	}
+	let all = [...grams.values()]
+	if (all.length > MAX_FTS_TRIGRAMS)
+		all = Array.from({ length: MAX_FTS_TRIGRAMS }, (_, i) => /** @type {string} */ (all[Math.floor(i * all.length / MAX_FTS_TRIGRAMS)]))
+	return all.map(g => '"' + g.replace(/"/g, '""') + '"').join(' AND ')
+}
+
+/** Rebuilds a contentless trigram FTS over `source(id, text)` as detail=none, in batches (each its own
+ * transaction, `on_batch` awaited in between), then swaps it in. Queries keep using the old table until the
+ * swap; an interrupted run starts over. @returns whether it ran (false: already detail=none, or cancelled) */
+async function upgrade_fts_detail_none(/** @type {Db} */ db, /** @type string */ fts, /** @type string */ source, /** @type {(progress:number, took_ms:number)=>Promise<boolean|void>} */ on_batch) {
+	if (String(db.get('select sql from sqlite_master where name = ?', [fts])?.sql || '').includes('detail=none'))
+		return false
+	let tmp = fts + '_new'
+	db.exec(`drop table if exists ${tmp}; create virtual table ${tmp} using fts5(text, content='', tokenize='trigram', contentless_delete=1, detail=none)`)
+	let max_id = Number(db.get(`select max(id) as m from ${source}`)?.m || 0)
+	for (let after = 0; after < max_id;) {
+		let t = Date.now()
+		let upto = Number(db.get(`select max(id) as m from (select id from ${source} where id > ? order by id limit 200000)`, [after])?.m ?? max_id)
+		db.run(`insert into ${tmp}(rowid, text) select id, text from ${source} where id > ? and id <= ?`, [after, upto])
+		after = upto
+		if (await on_batch(after / max_id, Date.now() - t) === false)
+			return false
+	}
+	// the sync triggers name the fts table; they're recreated as they are once the new table has its name
+	let triggers = db.all("select name, sql from sqlite_master where type = 'trigger' and tbl_name = ?", [source]).filter(r => String(r.sql).includes(fts))
+	db.exec('begin')
+	for (let r of triggers)
+		db.exec(`drop trigger ${r.name}`)
+	db.exec(`drop table ${fts}; alter table ${tmp} rename to ${fts}`)
+	for (let r of triggers)
+		db.exec(String(r.sql))
+	db.exec('commit')
+	return true
 }
 
 /** Turns one user-entered "files to include/exclude" token into an array of micromatch globs,
@@ -899,7 +973,8 @@ function build_path_filter(/** @type {{include?:string[], exclude?:string[], roo
 
 // shared with the VCS history index (vcs-history.js) so both rank and filter identically
 module.exports.Db = Db
-module.exports.build_fts_query = build_fts_query
+module.exports.trigram_query = trigram_query
+module.exports.upgrade_fts_detail_none = upgrade_fts_detail_none
 module.exports.build_path_filter = build_path_filter
 module.exports.line_score = line_score
 module.exports.rank_files = rank_files

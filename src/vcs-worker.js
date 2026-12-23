@@ -34,6 +34,8 @@ const bulk_deletion = { enabled: false, lines: 5000, files: 200 }
 
 // set by the host via RPC while the loops below run
 const state = { paused: false, cancelled: false }
+// set by the host on each sync: the git binary VS Code's git extension uses
+let git_bin = 'git'
 /** @type {import('child_process').ChildProcess|null} */
 let active_child = null
 
@@ -48,7 +50,7 @@ async function wait_while_paused() {
 function run_git(/** @type string */ git_dir, /** @type string[] */ args, { stdin = '', on_data = (/** @type string */ _s) => {}, cwd = '', ok_codes = [0] } = {}) {
 	return new Promise((resolve, reject) => {
 		let started = Date.now()
-		let child = spawn('git', [...cwd ? [] : ['--git-dir', git_dir], '-c', 'core.quotePath=false', ...args], { stdio: ['pipe', 'pipe', 'pipe'], cwd: cwd || undefined })
+		let child = spawn(git_bin, [...cwd ? [] : ['--git-dir', git_dir], '-c', 'core.quotePath=false', ...args], { stdio: ['pipe', 'pipe', 'pipe'], cwd: cwd || undefined })
 		active_child = child
 		if (child.pid) {
 			try {
@@ -524,6 +526,8 @@ let rerun_repos = null
 let active_git_dirs = new Set()
 // Repos show up one by one at startup; one not in the running pass shouldn't wait for hours of step 3.
 const new_repo_waiting = () => !! rerun_repos?.some(r => ! active_git_dirs.has(r.git_dir))
+// the one-time conversion of an older history db (VcsHistory.upgrade) ran in this worker
+let upgraded = false
 
 /** Brings the history index up to date for these repos (one entry per git dir). Steps: 1/3 commit
  * messages + stashes, 2/3 unmerged branches + the checkout comparison, 3/3 commit diffs. */
@@ -541,6 +545,16 @@ async function sync(/** @type {{git_dir:string, root:string, cwd:string}[]} */ r
 			active_git_dirs = new Set(list.map(r => r.git_dir))
 			ignore_cache = new Map()
 			log_debug(`vcs history: sync of ${list.length} repo(s): ${list.map(r => r.git_dir).join(', ')}`)
+			if (! upgraded) {
+				await history.upgrade(async (_p, took) => {
+					await throttle(took)
+					await wait_while_paused()
+					return ! state.cancelled
+				})
+				if (state.cancelled)
+					return
+				upgraded = true
+			}
 			// Only repos whose git dir is gone are dropped: VS Code reports repos gradually, so one missing from
 			// this list may just not be discovered yet (and queries only show repos inside the workspace anyway).
 			for (let r of history.repos())
@@ -645,7 +659,10 @@ async function sync(/** @type {{git_dir:string, root:string, cwd:string}[]} */ r
 
 /** @type {Record<string, (...args:any[])=>any>} */
 const methods = {
-	sync: (/** @type {{git_dir:string, root:string, cwd:string}[]} */ repos) => { sync(repos).catch(e => log_error('vcs history sync failed', String(e))) },
+	sync: (/** @type {{git_dir:string, root:string, cwd:string}[]} */ repos, /** @type string */ git_path) => {
+		git_bin = git_path || 'git'
+		sync(repos).catch(e => log_error('vcs history sync failed', String(e)))
+	},
 	set_paused: (/** @type boolean */ v) => {
 		if (v !== state.paused)
 			log_debug(`vcs history: ${v ? 'paused (workspace index is updating)' : 'resumed'}`)

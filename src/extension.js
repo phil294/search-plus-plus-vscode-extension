@@ -14,7 +14,7 @@ const { execFile } = require('child_process')
 const path = require('path')
 const { VCS_SCHEME, short_hash, format_date, vcs_label, revision_uri, revision_language, commit_uri } = require('./vcs-ui')
 const { KIND_STASH, KIND_BRANCH } = require('./vcs-history')
-const { register_vcs_actions, render_changed_files, gitlens_available, report_git_error } = require('./vcs-actions')
+const { register_vcs_actions, render_changed_files, gitlens_available, report_git_error, git_text, git_bin, set_git_path } = require('./vcs-actions')
 
 /** @typedef {import('./indexer').IndexDoc} IndexDoc */
 /** @typedef {import('./indexer').FileMeta} FileMeta */
@@ -305,6 +305,9 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		index_params: get_index_params(),
 		on_progress: (/** @type number? */ p) => on_index_queue_progress(p),
 		on_index_start: (/** @type number */ files) => on_index_start(files),
+		on_upgrade_progress: (/** @type number? */ p) => p == null
+			? main_status.now('')
+			: main_status.set(`$(search-fuzzy) Upgrading index ${Math.round(p * 100)}%`, () => 'Search++ is converting its index to a smaller format (once). Searching works meanwhile, indexing of changed files resumes afterwards.'),
 		on_vcs_progress: (/** @type {import('./indexer-client').VcsProgress} */ p) => on_vcs_progress(p),
 		on_vcs_start: (/** @type {{remaining:number, remaining_branches:number, total:number}} */ p) => on_vcs_start(p),
 	})
@@ -329,7 +332,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	// text-searched, not watched). search++.watcherExclude is the final override of both, e.g. `false` there
 	// un-excludes a pattern; a `false` in files.exclude / search.exclude also un-excludes a watcher pattern.
 	const exclude_config_keys = ['files.watcherExclude', 'files.exclude', 'search.exclude', 'search++.watcherExclude']
-	let config_obj = (/** @type string */ key) => /** @type {Record<string, boolean>} */ (vscode.workspace.getConfiguration().get(key) || {}) // eslint-disable-line no-extra-parens
+	let config_obj = (/** @type string */ key) => /** @type {Record<string, boolean>} */ (vscode.workspace.getConfiguration().get(key) || {})
 	let only_false = (/** @type {Record<string, boolean>} */ obj) => Object.fromEntries(Object.entries(obj).filter(e => e[1] === false))
 	let true_keys = (/** @type {Record<string, boolean>} */ obj) => Object.entries(obj).filter(e => e[1]).map(e => e[0])
 
@@ -381,7 +384,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	let uri_to_file_meta = async (/** @type vscode.Uri */ uri, /** @type boolean */ index_content = true) => {
 		let file_stat = await stat(uri.fsPath)
 		// TODO: eslint comment not required?
-		return /** @type FileMeta */ ({ // eslint-disable-line no-extra-parens
+		return /** @type FileMeta */ ({
 			path: uri.path,
 			size: file_stat.size,
 			mtime: Math.round(file_stat.mtimeMs / 1000),
@@ -520,7 +523,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		// The worker owns the index: it diffs the new file set against what's stored, (re)indexes
 		// changed files and removes files that no longer exist.
 		indexing_in_flight = true
-		indexer_client.sync_files(/** @type {FileMeta[]} */ (new_file_metas)) // eslint-disable-line no-extra-parens
+		indexer_client.sync_files(/** @type {FileMeta[]} */ (new_file_metas))
 			.then(() => prefetch_default_order(indexer_client)) // warm the picker's empty-query order so Ctrl+P is instant
 			.catch((/** @type any */ e) => log_error('sync_files failed', e))
 			.finally(() => {
@@ -578,7 +581,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			uri_to_file_meta(u, ! name_only_paths.has(u.path)).catch(() => null)))) // file may vanish between event and stat
 			.filter((/** @type {FileMeta?} */ m) => !! m)
 		if (metas.length)
-			indexer_client.index_files(/** @type {FileMeta[]} */ (metas)) // eslint-disable-line no-extra-parens
+			indexer_client.index_files(/** @type {FileMeta[]} */ (metas))
 				.then(() => rerun_search_live())
 				.catch((/** @type any */ e) => log_error('index_files failed', e))
 		if (metas.length)
@@ -599,7 +602,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 		mark_file_list_stale(indexer_client) // removed files must drop out of the picker's empty-query list
 	}
 	let file_changed = async (/** @type vscode.Uri */ uri) => {
-		if (uri.fsPath.endsWith('/FETCH_HEAD'))
+		if (uri.path.endsWith('/FETCH_HEAD'))
 			return false
 		watcher_events++
 		log_debug('file changed', uri.fsPath)
@@ -659,7 +662,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	let webview = null
 	/** @type {SearchParams|null} */
 	let last_search = null
-	// Bumped on every new search/clear so a slow phase-2 (line scan) from a superseded query can't
+	// Bumped on every new search/clear so slow results (current or history) of a superseded query can't
 	// overwrite the results of the query the user is now looking at.
 	let search_gen = 0
 	// The AbortController of the current ripgrep fallback (regex with no prefilterable literal), so a
@@ -714,7 +717,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 				new RegExp(params.query, case_sensitive ? '' : 'i') // eslint-disable-line no-new
 			} catch (e) {
 				// invalid regex: clear results and tell the webview so it can flag the input
-				webview?.webview.postMessage({ type, phase: 'lines', query: params.query, has_more: false, results: [], workspace_folders, regex_error: String((/** @type any */ (e))?.message || e) }) // eslint-disable-line no-extra-parens
+				webview?.webview.postMessage({ type, phase: 'lines', query: params.query, has_more: false, results: [], workspace_folders, regex_error: String(/** @type any */ (e)?.message || e) })
 				return
 			}
 		// Multi-line and terms-anywhere-in-file queries have no history counterpart (history isn't stored as whole files).
@@ -879,7 +882,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 					last_search = { query: message.query, include: message.include, exclude: message.exclude, case_sensitive: !! message.case_sensitive, regex: !! message.regex, file_scope: !! message.file_scope }
 					highlight_visible_editors()
 					if (! message.query?.trim()) {
-						search_gen++ // cancel any in-flight phase-2 from a previous query
+						search_gen++ // drops in-flight results of the previous query
 						if (active_rg_abort) {
 							active_rg_abort.abort()
 							active_rg_abort = null
@@ -1005,13 +1008,11 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 	let git_common_dir = (/** @type string */ root) => {
 		let p = git_dir_cache.get(root)
 		if (! p) {
-			p = new Promise(resolve => execFile('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }, (err, out) => resolve(err ? null : String(out).trim())))
+			p = new Promise(resolve => execFile(git_bin(), ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }, (err, out) => resolve(err ? null : String(out).trim())))
 			git_dir_cache.set(root, p)
 		}
 		return p
 	}
-	let git_text = (/** @type string */ git_dir, /** @type string[] */ args) => new Promise((resolve, reject) =>
-		execFile('git', ['--git-dir', git_dir, ...args], { maxBuffer: 512 * 1024 * 1024, encoding: 'utf8' }, (err, out) => err ? reject(err) : resolve(out)))
 
 	/** @type {import('./vscode.git').API|null} */
 	let git_api = null
@@ -1033,7 +1034,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 				repos.set(git_dir, { root: repo.rootUri.path, cwd: repo.rootUri.fsPath })
 		}
 		if (repos.size && vcs_enabled())
-			indexer_client.vcs_sync([...repos].map(([git_dir, r]) => ({ git_dir, ...r })))
+			indexer_client.vcs_sync([...repos].map(([git_dir, r]) => ({ git_dir, ...r })), git_bin())
 				.catch((/** @type any */ e) => log_error('git history sync failed', e))
 	}
 	let schedule_vcs_sync = (delay = 3000) => {
@@ -1065,6 +1066,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 			return log_info('git extension unavailable, no git history index')
 		let api = (ext.isActive ? ext.exports : await ext.activate()).getAPI(1)
 		git_api = api
+		set_git_path(api.git.path)
 		context.subscriptions.push(api.onDidOpenRepository(watch_repo))
 		for (let r of api.repositories)
 			watch_repo(r)
@@ -1120,7 +1122,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 				return String(await git_text(q.g, ['show', `${q.r}:${q.p}`]))
 			} catch (e) {
 				report_git_error(e)
-				return `Search++: this revision is no longer available in git (${q.r}:${q.p}).\n${String(/** @type any */ (e)?.message || e)}` // eslint-disable-line no-extra-parens
+				return `Search++: this revision is no longer available in git (${q.r}:${q.p}).\n${String(/** @type any */ (e)?.message || e)}`
 			}
 		},
 	}))
@@ -1212,7 +1214,7 @@ module.exports.activate = async (/** @type vscode.ExtensionContext */context) =>
 				return void skip_definition_lookup.delete(definition_hash)
 			skip_definition_lookup.add(definition_hash)
 			let has_other_providers = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', doc.uri, pos)
-			if (/** @type {any} */ (has_other_providers)?.length) // eslint-disable-line no-extra-parens
+			if (/** @type {any} */ (has_other_providers)?.length)
 				return
 			log_debug('provideDefinition', word)
 			let results = await indexer_client.find_definition_lines(word, 250)

@@ -27,24 +27,24 @@ createApp({
 		// is a shallowRef: the render effect tracks only the array identity, not thousands of nested
 		// properties. This makes both mount and teardown near-native (a deep-reactive list of ~1000 matches
 		// cost 80-160ms to tear down; raw objects cost single-digit ms).
-		const results = shallowRef(/** @type {ResultFile[]} */ ([])) // eslint-disable-line no-extra-parens
+		const results = shallowRef(/** @type {ResultFile[]} */ ([]))
 		// rows only ever hold indices into the current results, so the lookup can't miss
-		const file_at = (/** @type {number} */ fi) => /** @type {ResultFile} */ (results.value[fi]) // eslint-disable-line no-extra-parens
+		const file_at = (/** @type {number} */ fi) => /** @type {ResultFile} */ (results.value[fi])
 		// a file and its git history share a path, so identity includes the source
 		const file_key = (/** @type {ResultFile} */ f) => (f.source || '') + ':' + f.path
 		// Collapse state lives here (keyed by path) instead of on the raw file objects, which can't be
 		// reactive. Persists across result swaps for free.
-		const collapsed_files = ref(/** @type {Record<string, boolean>} */ ({})) // eslint-disable-line no-extra-parens
+		const collapsed_files = ref(/** @type {Record<string, boolean>} */ ({}))
 		// Bumped on every fresh query so the keyed .results-list wrapper is remounted -> the old subtree is
 		// torn down in one native removal instead of per-row.
 		const results_key = ref(0)
 		const has_more = ref(false)
 		const loading = ref(false)
-		const workspace_folders = ref(/** @type {{name:string, path:string}[]} */ ([])) // eslint-disable-line no-extra-parens
-		const search_input = ref(/** @type {HTMLTextAreaElement|null} */ (null)) // eslint-disable-line no-extra-parens
-		const include_input = ref(/** @type {HTMLInputElement|null} */ (null)) // eslint-disable-line no-extra-parens
-		const exclude_input = ref(/** @type {HTMLInputElement|null} */ (null)) // eslint-disable-line no-extra-parens
-		const results_container = ref(/** @type {HTMLElement|null} */ (null)) // eslint-disable-line no-extra-parens
+		const workspace_folders = ref(/** @type {{name:string, path:string}[]} */ ([]))
+		const search_input = ref(/** @type {HTMLTextAreaElement|null} */ (null))
+		const include_input = ref(/** @type {HTMLInputElement|null} */ (null))
+		const exclude_input = ref(/** @type {HTMLInputElement|null} */ (null))
+		const results_container = ref(/** @type {HTMLElement|null} */ (null))
 		const selected = ref(-1)
 		// Process only this many result FILES on the first paint of a large result set; the rest follow a
 		// macrotask later (see reveal()). The real cost is the tree/flat_rows computed (and Vue lazily
@@ -80,7 +80,7 @@ createApp({
 				(has_more.value ? ' (truncated, please refine your search)' : '')
 		})
 
-		const dir_collapsed = ref(/** @type {Record<string, boolean>} */ ({})) // eslint-disable-line no-extra-parens
+		const dir_collapsed = ref(/** @type {Record<string, boolean>} */ ({}))
 		const toggle_dir = (/** @type {string} */ key) => { dir_collapsed.value[key] = ! dir_collapsed.value[key] }
 		const view_mode = ref(localStorage.getItem('search_view_mode') || 'tree')
 		const toggle_view_mode = () => {
@@ -112,7 +112,7 @@ createApp({
 		// (logic adapted from GitLG's files_tree). Each leaf dir node carries its files; `key` is
 		// the full path from the root (stable, used for collapse state), `label` the display text.
 		const build_tree = (/** @type {{file:ResultFile, fi:number}[]} */ entries, /** @type {string} */ key_prefix) => {
-			const root = /** @type {TreeNode} */ ({ dirs: {}, files: [], key: '', label: '' }) // eslint-disable-line no-extra-parens
+			const root = /** @type {TreeNode} */ ({ dirs: {}, files: [], key: '', label: '' })
 			for (const { file, fi } of entries) {
 				let curr = root
 				let acc = key_prefix
@@ -243,19 +243,21 @@ createApp({
 		})
 
 		// Paint a large result set in two steps: a small first batch immediately, then the rest after a
-		// macrotask so the first batch actually paints AND any already-queued newer message (e.g. phase-2
-		// resolved lines arriving right after phase-1 candidates) gets processed first — that newer
-		// message cancels this pending expand, so a superseded set never pays for a full render.
+		// macrotask so the first batch actually paints AND any already-queued newer message (e.g. git history
+		// results arriving right after the current ones) gets processed first — that newer
+		// message cancels this pending expand, so a superseded set never pays for a full render. A continuation of the
+		// same query starts at the `shown` files already rendered: shrinking first would tear down and rebuild those rows.
 		/** @type {ReturnType<typeof setTimeout>|null} */
 		let pending_reveal = null
-		const reveal = (/** @type {string} */ label, /** @type {() => void} */ on_first_paint, /** @type {() => void} */ on_full) => {
+		const reveal = (/** @type {string} */ label, /** @type {() => void} */ on_first_paint, /** @type {() => void} */ on_full, shown = 0) => {
 			if (pending_reveal) { clearTimeout(pending_reveal); pending_reveal = null }
 			const total = results.value.length
-			if (total > INITIAL_FILES) {
+			const first = Math.max(INITIAL_FILES, shown)
+			if (total > first) {
 				const t0 = performance.now()
-				file_limit.value = INITIAL_FILES
+				file_limit.value = first
 				nextTick().then(() => {
-					log(label + ': first', INITIAL_FILES, 'of', total, 'files patched', (performance.now() - t0).toFixed(1) + 'ms')
+					log(label + ': first', first, 'of', total, 'files patched', (performance.now() - t0).toFixed(1) + 'ms')
 					if (on_first_paint)
 						on_first_paint()
 				})
@@ -295,7 +297,7 @@ createApp({
 		// CSS sticky can't end a header at its subtree; the overlay gets clones of the ancestor headers instead.
 		const sticky_enabled = ref(true)
 		const sticky_max = ref(7)
-		const sticky_el = ref(/** @type {HTMLElement|null} */ (null)) // eslint-disable-line no-extra-parens
+		const sticky_el = ref(/** @type {HTMLElement|null} */ (null))
 		// per row: its parent header row and the last row of its subtree
 		const row_links = computed(() => {
 			const rows = flat_rows.value
@@ -325,11 +327,11 @@ createApp({
 			sticky_frame = 0
 			const container = results_container.value
 			const overlay = sticky_el.value
-			const rows_el = /** @type {HTMLCollectionOf<HTMLElement>|undefined} */ (container?.querySelector('.results-list')?.children) // eslint-disable-line no-extra-parens
+			const rows_el = /** @type {HTMLCollectionOf<HTMLElement>|undefined} */ (container?.querySelector('.results-list')?.children)
 			if (! container || ! overlay)
 				return
 			const rows = flat_rows.value
-			const row_el = (/** @type {number} */ i) => /** @type {HTMLElement} */ (rows_el?.[i]) // eslint-disable-line no-extra-parens
+			const row_el = (/** @type {number} */ i) => /** @type {HTMLElement} */ (rows_el?.[i])
 			/** @type {{ri:number, top:number, slot:number}[]} */
 			const nodes = []
 			let height = 0
@@ -376,7 +378,7 @@ createApp({
 				return
 			sticky_state = state
 			overlay.replaceChildren(...nodes.map((n, k) => {
-				const clone = /** @type {HTMLElement} */ (row_el(n.ri).cloneNode(true)) // eslint-disable-line no-extra-parens
+				const clone = /** @type {HTMLElement} */ (row_el(n.ri).cloneNode(true))
 				clone.classList.add('sticky-row')
 				clone.classList.toggle('sticky-last', k === nodes.length - 1)
 				clone.style.top = n.top + 'px'
@@ -395,7 +397,7 @@ createApp({
 		window.addEventListener('resize', () => schedule_sticky(true))
 		// A click on a sticky clone goes to the same element of the real row, which is then revealed in its sticky slot.
 		const on_sticky_click = (/** @type {MouseEvent} */ event) => {
-			const target = /** @type {HTMLElement|null} */ (event.target) // eslint-disable-line no-extra-parens
+			const target = /** @type {HTMLElement|null} */ (event.target)
 			const clone = target?.closest('.sticky-row')
 			const container = results_container.value
 			if (! target || ! (clone instanceof HTMLElement) || ! container)
@@ -956,6 +958,7 @@ createApp({
 				const sel = fresh ? null : capture_selection()
 				const container = results_container.value
 				const prev_scroll = fresh ? 0 : container ? container.scrollTop : 0
+				const shown = fresh ? 0 : displayed_results.value.length
 				// Detach the live highlight ranges from the old rows BEFORE they are torn down: a live Range
 				// still pointing into a .line-text node forces a synchronous revalidation on every node removal
 				// (100ms+ teardowns for a modest list). Repointed to body here, then rebuilt post-render.
@@ -982,7 +985,7 @@ createApp({
 					reveal(final ? 'final' : 'partial', () => {
 						if (container)
 							container.scrollTop = prev_scroll
-					}, highlight_search_terms)
+					}, highlight_search_terms, shown)
 			} else if (message.type === 'results_live') {
 				// In-place update after the index changed: drop files that no longer match and
 				// refresh the matches of already-shown files (never add new file entries), keeping
@@ -996,6 +999,7 @@ createApp({
 						: { path: file_key(file_at(sel_row.fi)), line: file_at(sel_row.fi).matches[sel_row.mi]?.line_number }
 				const container = results_container.value
 				const prev_scroll = container ? container.scrollTop : 0
+				const shown = displayed_results.value.length
 				release_highlights()
 				results.value = results.value.flatMap(f => {
 					const updated = new_by_key.get(file_key(f))
@@ -1014,7 +1018,7 @@ createApp({
 				reveal('live', () => {
 					if (container)
 						container.scrollTop = prev_scroll
-				}, highlight_search_terms)
+				}, highlight_search_terms, shown)
 			} else if (message.type === 'tree_settings') {
 				sticky_enabled.value = !! message.sticky
 				sticky_max.value = Math.max(0, Number(message.sticky_max) || 0)

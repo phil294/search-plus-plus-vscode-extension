@@ -5,8 +5,13 @@ const { execFile } = require('child_process')
 const { VCS_SCHEME, short_hash, commit_uri } = require('./vcs-ui')
 const { log_debug } = require('./log')
 
+// the git binary VS Code's git extension resolved (`git.path` setting, Windows installs not on PATH)
+let git_path = 'git'
+const set_git_path = (/** @type {string|undefined} */ p) => { git_path = p || 'git' }
+const git_bin = () => git_path
+
 const git_text = (/** @type string */ git_dir, /** @type string[] */ args, cwd = '') => new Promise((resolve, reject) =>
-	execFile('git', ['--git-dir', git_dir, '-c', 'core.quotePath=false', ...args], { maxBuffer: 512 * 1024 * 1024, encoding: 'utf8', cwd: cwd || undefined },
+	execFile(git_path, ['--git-dir', git_dir, '-c', 'core.quotePath=false', ...args], { maxBuffer: 512 * 1024 * 1024, encoding: 'utf8', cwd: cwd || undefined },
 		(err, out, stderr) => err ? reject(Object.assign(err, { stderr: String(stderr) })) : resolve(String(out))))
 
 // commits that vanished from git (rewritten history, gc'd stashes) are expected; anything else, e.g. a broken git config, isn't
@@ -25,7 +30,7 @@ function report_git_error(/** @type any */ e) {
 
 function relative_time(/** @type number */ unix_s) {
 	let s = Math.max(0, Date.now() / 1000 - unix_s)
-	for (let [unit, secs] of /** @type {[string, number][]} */ ([['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]])) // eslint-disable-line no-extra-parens
+	for (let [unit, secs] of /** @type {[string, number][]} */ ([['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]]))
 		if (s >= secs) {
 			let n = Math.floor(s / secs)
 			return `${n} ${unit}${n === 1 ? '' : 's'} ago`
@@ -255,7 +260,7 @@ function register_vcs_actions(context, { commit_info }) {
 			let ref = commit_query(doc)
 			if (! ref)
 				return []
-			let { files } = await commit_changes(ref.g, ref.h).catch(() => ({ files: /** @type {ChangedFile[]} */ ([]) })) // eslint-disable-line no-extra-parens
+			let { files } = await commit_changes(ref.g, ref.h).catch(() => ({ files: /** @type {ChangedFile[]} */ ([]) }))
 			let summary = changes_summary(files)
 			let start = -1
 			for (let i = 0; i < doc.lineCount && start === -1; i++)
@@ -380,4 +385,4 @@ function register_vcs_actions(context, { commit_info }) {
 			update_blame(editor)
 }
 
-module.exports = { register_vcs_actions, render_changed_files, gitlens_available, report_git_error }
+module.exports = { register_vcs_actions, render_changed_files, gitlens_available, report_git_error, git_text, git_bin, set_git_path }

@@ -1,7 +1,7 @@
 {
 	"name": "search-plusplus",
 	"description": "A fast, indexed full text search VSCode extension, with optional intellisense",
-	"version": "0.0.14",
+	"version": "0.0.15",
 	"icon": "img/logo.png",
 	"publisher": "phil294",
 	"private": false,
@@ -193,7 +193,7 @@
 	},
 	"scripts": {
 		"type-check": "tsc --noEmit && tsc --noEmit -p webview",
-		"lint": "eslint . --report-unused-disable-directives --max-warnings 0"
+		"lint": "eslint . --report-unused-disable-directives --max-warnings 0 --quiet"
 	},
 	"devDependencies": {
 		"@types/better-sqlite3": "^9.6.0",

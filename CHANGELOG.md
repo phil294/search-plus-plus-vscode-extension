@@ -4,6 +4,13 @@ Entries usually sorted by importance.
 
 <!-- CHANGELOG_PLACEHOLDER -->
 
+### v0.0.15 2026-12-27
+
+- [`c29564f`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/c29564f) Add full FTS Index of Git history
+
+- [`38fa50b`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/38fa50b) Change watcherExclude settings affected files to still show them in file picker, while still not fts indexing them
+- [`0cfac95`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/0cfac95) Search results tree view: Implement sticky scroll by respecting `workbench.tree.enableStickyScroll` and `workbench.tree.stickyScrollMaxItemCount`
+
 ### v0.0.14 2026-12-14
 
 - [`fef7e2b`](https://github.com/phil294/search-plus-plus-vscode-extension/commit/fef7e2b) File picker startup speed

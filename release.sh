@@ -12,7 +12,7 @@ pause() {
 
 on_close() {
     echo "module.exports = require('./src/extension')" > main.js # revert
-    rm -f worker.js # bundled only for packaging; dev loads src/worker.js
+    rm -f worker.js vcs-worker.js # bundled only for packaging; dev loads src/*worker.js
 }
 trap on_close EXIT
 
@@ -73,6 +73,8 @@ run npm run lint
 node_modules/.bin/esbuild src/extension.js --bundle --platform=node --outfile=main.js --external:vscode --external:@vscode/ripgrep --external:better-sqlite3
 # the indexer runs in a separate worker thread; it is bundled to the root as worker.js (src/ is not shipped)
 node_modules/.bin/esbuild src/worker.js --bundle --platform=node --outfile=worker.js --external:vscode --external:@vscode/ripgrep --external:better-sqlite3
+# the git history indexer runs in its own worker thread, bundled the same way
+node_modules/.bin/esbuild src/vcs-worker.js --bundle --platform=node --outfile=vcs-worker.js --external:vscode --external:@vscode/ripgrep --external:better-sqlite3
 
 echo built
 

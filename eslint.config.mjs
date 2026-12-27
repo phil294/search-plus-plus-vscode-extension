@@ -37,7 +37,7 @@ neostandard({})
 						'-': false,
 					},
 				}],
-				'no-extra-parens': ['error', 'all'],
+				'@stylistic/no-extra-parens': ['error', 'all', { allowParensAfterCommentPattern: '@type' }], // JSDoc casts need the parens
 				'promise/param-names': 'off',
 				'@stylistic/object-property-newline': 'off',
 				'@stylistic/operator-linebreak': 'off',

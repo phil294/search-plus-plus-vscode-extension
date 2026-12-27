@@ -135,7 +135,7 @@ async function main() {
 	let indexer = new Indexer({ storage_path, rows_per_chunk, min_word_length, extra_pragmas })
 	let queue = new IndexQueue(indexer, { read_group_size, docs_batch_bytes_threshold, max_index_size, yield_interval_ms, yield_sleep_ms, max_docs_per_batch, max_avg_line_length })
 	for (let m of metas)
-		queue.add(/** @type {any} */ (m)) // eslint-disable-line no-extra-parens
+		queue.add(/** @type {any} */ (m))
 
 	// instrument db time (attribute by sql keyword) without touching source
 	let timings = { fts: 0, file_content: 0, file: 0, delete: 0, other: 0, calls: 0 }

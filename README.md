@@ -203,6 +203,7 @@ TODO
 
 Please open issues in the [GitHub Repository](https://github.com/phil294/search-plus-plus-vscode-extension) for feedback, bugs and feature requests.
 
+
 ## Debugging
 
 See `verboseLogging` above.
@@ -217,3 +218,7 @@ See `verboseLogging` above.
 - [SQLite FTS5 Extension](https://sqlite.org/fts5.html)
 - [better-sqlite3](https://github.com/WiseLibs/better-sqlite3)
 - [bevry/istextorbinary](https://github.com/bevry/istextorbinary)
+
+## AI
+
+Up until 3ee2120 (2026-09-15, at 0.0.5), everything in this project was written by hand. Starting with that commit and released with 0.0.6, the project's further development has been done 100% by LLMs. Features and inner workings were not affected much by this.

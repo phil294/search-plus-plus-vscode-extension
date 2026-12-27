@@ -28,7 +28,7 @@ run() {
     done
 }
 
-echo update readme
+echo update + commit readme
 pause
 
 if ! [ -z "$(git status --porcelain)" ]; then
@@ -40,7 +40,11 @@ fi
 run git push --tags origin master --dry-run
 
 run node_modules/.bin/vsce verify-pat
-run node_modules/.bin/ovsx verify-pat -p "$(cat ~/.open-vsx-access-token)"
+ovsx_verify_pat() { # so the token contents aren't shown in run() output
+    node_modules/.bin/ovsx verify-pat -p "$(cat ~/.open-vsx-access-token)"
+}
+export -f ovsx_verify_pat
+run ovsx_verify_pat
 
 run gh auth status
 verify_gh() {
@@ -50,14 +54,16 @@ export -f verify_gh
 run verify_gh
 
 : ''
-run node_modules/.bin/ncu --cooldown 50 -u -x '@types/vscode'
+run node_modules/.bin/ncu --cooldown 51 -u -x '@types/vscode'
 run npm i
-if ! [ -z "$(git status --porcelain)" ]; then
+if ! [ -z "$(git status --porcelain | grep package-lock.json)" ]; then
     run git add package.json package-lock.json
     run git commit -m 'dependencies-upgrade'
     echo 'deps upgraded'
+else
+    echo 'already up to date'
 fi
-    pause
+pause
 # '
 
 run npm run type-check
@@ -124,6 +130,7 @@ echo 'check vsix package before publish'
 pause
 pause
 
+# TODO: automate
 echo 'install vsix and test'
 pause
 pause
@@ -132,7 +139,11 @@ run node_modules/.bin/vsce publish
 echo 'vsce published'
 pause
 
-run node_modules/.bin/ovsx publish "$vsix_file" -p "$(cat ~/.open-vsx-access-token)"
+ovsx_publish() { # so the token outputs aren't shown in run() output
+    node_modules/.bin/ovsx publish "$vsix_file" -p "$(cat ~/.open-vsx-access-token)"
+}
+export -f ovsx_publish
+run ovsx_publish
 echo 'ovsx published'
 pause
 

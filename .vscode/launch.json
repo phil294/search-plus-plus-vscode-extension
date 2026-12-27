@@ -8,6 +8,15 @@
 			"runtimeExecutable": "${execPath}",
 			"args": [
 				"--extensionDevelopmentPath=${workspaceRoot}",
+			],
+		},
+		{
+			"name": "Run Extension with other extensions disabled",
+			"type": "extensionHost",
+			"request": "launch",
+			"runtimeExecutable": "${execPath}",
+			"args": [
+				"--extensionDevelopmentPath=${workspaceRoot}",
 				"--disableExtensions"
 			],
 		}

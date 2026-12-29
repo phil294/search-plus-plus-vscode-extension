@@ -222,3 +222,5 @@ See `verboseLogging` above.
 ## AI
 
 Up until 3ee2120 (2026-09-15, at 0.0.5), everything in this project was written by hand. Starting with that commit and released with 0.0.6, the project's further development has been done 100% by LLMs. Features and inner workings were not affected much by this.
+
+The README is and stays 100% hand-written.
